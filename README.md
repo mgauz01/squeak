@@ -12,7 +12,7 @@ Local voice dictation for Windows. Speech stays on your PC.
 
 <br><br>
 
-<a href="https://github.com/mgauz01/squeak/releases/latest/download/Squeak-0.1.0-x64.msi">
+<a href="https://github.com/mgauz01/squeak/releases/latest">
   <img alt="Download Squeak for Windows (MSI x64)" src="https://img.shields.io/badge/Download%20for%20Windows-MSI%20(x64)-962872?style=for-the-badge&logo=windows&logoColor=white">
 </a>
 
@@ -62,7 +62,7 @@ Windows 10+, a mic, admin rights for the MSI.
 Use the download button above, or grab `Squeak-*-x64.msi` from [Releases](https://github.com/mgauz01/squeak/releases). Installs to `C:\Program Files\Squeak\`. Remove via Settings → Apps.
 
 ```powershell
-msiexec /i ".\Squeak-0.1.0-x64.msi"
+msiexec /i ".\Squeak-0.1.3-x64.msi"
 ```
 
 Build from source ([Rust](https://rustup.rs/) on Windows): clone, `cargo run --release`. MSI: `.\installer\build.ps1` ([WiX 3.14](https://github.com/wixtoolset/wix3/releases/tag/wix3141rtm), e.g. `choco install wixtoolset --version=3.14.1 -y`).
