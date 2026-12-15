@@ -11,7 +11,7 @@ use crate::asr::chunking::transcribe_chunked;
 use crate::asr::engine::recommended_thread_count;
 use crate::asr::engine::{AsrEngine, AsrError};
 use crate::asr::factory::create_engine;
-use crate::asr::moonshine::{configure_ort_runtime, is_likely_directml_inference_error};
+use crate::asr::moonshine::configure_ort_runtime;
 use crate::asr::provision::{ensure_model, DownloadProgress};
 use crate::config::{AsrModelId, ModelTier};
 
@@ -42,28 +42,20 @@ enum WorkerCommand {
     Reload {
         model: AsrModelId,
     },
-    ApplyOrtConfig {
-        ort: AsrWorkerConfig,
-        model: AsrModelId,
-    },
     Shutdown,
 }
 
-/// CPU/ORT settings for the background ASR worker.
+/// Settings for the background ASR worker.
 #[derive(Debug, Clone, Copy)]
 pub struct AsrWorkerConfig {
-    pub directml: bool,
     pub threads: usize,
-    pub xnnpack: bool,
     pub idle_unload_secs: u64,
 }
 
 impl AsrWorkerConfig {
     pub fn from_app_config(config: &crate::config::Config) -> Self {
         Self {
-            directml: config.directml,
             threads: config.asr_thread_count(),
-            xnnpack: config.xnnpack,
             idle_unload_secs: config.idle_unload_secs,
         }
     }
@@ -72,9 +64,7 @@ impl AsrWorkerConfig {
 impl Default for AsrWorkerConfig {
     fn default() -> Self {
         Self {
-            directml: false,
             threads: recommended_thread_count(),
-            xnnpack: false,
             idle_unload_secs: 600,
         }
     }
@@ -168,18 +158,6 @@ impl AsrWorker {
             .send(WorkerCommand::Reload { model })
             .map_err(|_| AsrError::WorkerClosed)
     }
-
-    /// Apply CPU/GPU runtime settings and schedule a model reload on the worker thread.
-    pub fn apply_ort_config(
-        &self,
-        ort: AsrWorkerConfig,
-        model: AsrModelId,
-    ) -> Result<(), AsrError> {
-        self.loaded_tag.store(0, Ordering::Release);
-        self.tx
-            .send(WorkerCommand::ApplyOrtConfig { ort, model })
-            .map_err(|_| AsrError::WorkerClosed)
-    }
 }
 
 impl Drop for AsrWorker {
@@ -192,9 +170,6 @@ struct WorkerState {
     loaded: Option<AsrModelId>,
     engine: Option<Box<dyn AsrEngine>>,
     ort: AsrWorkerConfig,
-    /// After a DirectML inference failure, stay on CPU for the rest of this session.
-    force_cpu: bool,
-    loaded_on_directml: bool,
 }
 
 fn worker_main(
@@ -207,8 +182,6 @@ fn worker_main(
         loaded: None,
         engine: None,
         ort,
-        force_cpu: false,
-        loaded_on_directml: false,
     };
 
     loop {
@@ -252,11 +225,7 @@ fn worker_main(
             }
             WorkerCommand::Reload { model } => {
                 loaded_tag.store(0, Ordering::Release);
-                schedule_reload(&mut state, model, None);
-            }
-            WorkerCommand::ApplyOrtConfig { ort, model } => {
-                loaded_tag.store(0, Ordering::Release);
-                schedule_reload(&mut state, model, Some(ort));
+                schedule_reload(&mut state, model);
             }
             WorkerCommand::Shutdown => break,
         }
@@ -308,29 +277,13 @@ fn ensure_ready(
     Ok(())
 }
 
-fn schedule_reload(state: &mut WorkerState, model: AsrModelId, ort: Option<AsrWorkerConfig>) {
-    if let Some(ort) = ort {
-        state.ort = ort;
-        state.force_cpu = false;
-        info!(
-            "ASR runtime config updated ({} threads); model will reload",
-            ort.threads
-        );
-    } else {
-        info!(
-            "ASR model scheduled for reload on next ensure_ready ({})",
-            model.config_key()
-        );
-    }
+fn schedule_reload(state: &mut WorkerState, model: AsrModelId) {
+    info!(
+        "ASR model scheduled for reload on next ensure_ready ({})",
+        model.config_key()
+    );
     state.engine = None;
     state.loaded = Some(model);
-}
-
-fn use_directml(state: &WorkerState, model: AsrModelId) -> bool {
-    state.ort.directml
-        && !state.force_cpu
-        && model.compatible_with_directml()
-        && cfg!(feature = "directml")
 }
 
 fn load_engine(
@@ -338,14 +291,7 @@ fn load_engine(
     model: AsrModelId,
     dir: &std::path::Path,
 ) -> Result<(), AsrError> {
-    let on_directml = use_directml(state, model);
-    configure_ort_runtime(
-        model,
-        on_directml,
-        state.ort.threads,
-        state.ort.xnnpack && !on_directml,
-    );
-    state.loaded_on_directml = on_directml;
+    configure_ort_runtime(model, state.ort.threads);
     state.engine = Some(create_engine(model, dir, state.ort.threads)?);
     state.loaded = Some(model);
     warmup_engine(state);
@@ -385,37 +331,6 @@ fn transcribe_loaded(
     }
 
     let engine = state.engine.as_mut().ok_or(AsrError::NotLoaded)?;
-    match transcribe_chunked(engine.as_mut(), samples) {
-        Ok(text) => Ok(text),
-        Err(err) if state.loaded_on_directml && is_transient_directml_error(&err) => {
-            warn!("DirectML transcription failed ({err}); reloading model on CPU");
-            retry_transcribe_on_cpu(state, model, samples)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn is_transient_directml_error(err: &AsrError) -> bool {
-    match err {
-        AsrError::Transcription(message) | AsrError::Other(message) => {
-            is_likely_directml_inference_error(message)
-        }
-        _ => false,
-    }
-}
-
-fn retry_transcribe_on_cpu(
-    state: &mut WorkerState,
-    model: AsrModelId,
-    samples: &[f32],
-) -> Result<String, AsrError> {
-    state.engine = None;
-    state.force_cpu = true;
-    state.loaded_on_directml = false;
-    let dir = crate::asr::provision::model_dir(model);
-    load_engine(state, model, &dir)?;
-    eprintln!("Speech model reloaded on CPU after DirectML failure.");
-    let engine = state.engine.as_mut().ok_or(AsrError::NotLoaded)?;
     transcribe_chunked(engine.as_mut(), samples)
 }
 
@@ -431,33 +346,11 @@ mod tests {
     }
 
     #[test]
-    fn force_cpu_disables_directml_after_fallback() {
-        let state = WorkerState {
-            loaded: None,
-            engine: None,
-            ort: AsrWorkerConfig {
-                directml: true,
-                threads: 4,
-                xnnpack: false,
-                idle_unload_secs: 600,
-            },
-            force_cpu: true,
-            loaded_on_directml: false,
-        };
-        assert!(!use_directml(
-            &state,
-            AsrModelId::moonshine(crate::config::ModelTier::Small)
-        ));
-    }
-
-    #[test]
     fn unload_idle_engine_drops_loaded_model() {
         let mut state = WorkerState {
             loaded: Some(AsrModelId::moonshine(crate::config::ModelTier::Small)),
             engine: Some(Box::new(MockAsrEngine::new("ok"))),
             ort: AsrWorkerConfig::default(),
-            force_cpu: false,
-            loaded_on_directml: false,
         };
         unload_idle_engine(&mut state);
         assert!(state.engine.is_none());

@@ -178,15 +178,6 @@ impl AsrModelId {
         Self::Moonshine(ModelTier::Small),
         Self::Moonshine(ModelTier::Medium),
     ];
-
-    /// Whether this model's ONNX graph is known to run on the DirectML execution provider.
-    ///
-    /// All bundled Squeak models currently hit invalid `Slice` parameters on DirectML
-    /// (ORT `80070057` / `E_INVALIDARG`). Keep CPU until a model is verified on DML.
-    pub fn compatible_with_directml(self) -> bool {
-        let _ = self;
-        false
-    }
 }
 
 impl Serialize for AsrModelId {
@@ -211,14 +202,10 @@ pub struct Config {
     grammar_model: GrammarModelId,
     #[serde(default = "default_true")]
     pub autostart: bool,
-    #[serde(default)]
-    pub directml: bool,
-    /// ONNX Runtime CPU thread budget (`OMP_NUM_THREADS`). `0` = auto (logical cores, max 8).
+    /// CPU threads for the Moonshine models. `0` = auto (logical cores, max 8).
+    /// Parakeet's speed does not depend on it.
     #[serde(default)]
     pub asr_threads: usize,
-    /// Use XNNPACK CPU kernels when built with the `xnnpack` feature.
-    #[serde(default = "default_xnnpack")]
-    pub xnnpack: bool,
     /// Load the speech model at startup instead of on the first dictation hotkey.
     /// Off by default: the loaded model holds several hundred MB while idle.
     #[serde(default)]
@@ -227,10 +214,6 @@ pub struct Config {
     /// Defaults to 600s (10 minutes) so RAM is reclaimed between dictation sessions.
     #[serde(default = "default_idle_unload_secs")]
     pub idle_unload_secs: u64,
-}
-
-fn default_xnnpack() -> bool {
-    false
 }
 
 fn default_idle_unload_secs() -> u64 {
@@ -252,11 +235,7 @@ impl<'de> Deserialize<'de> for Config {
             #[serde(default = "default_true")]
             autostart: bool,
             #[serde(default)]
-            directml: bool,
-            #[serde(default)]
             asr_threads: usize,
-            #[serde(default = "default_xnnpack")]
-            xnnpack: bool,
             #[serde(default)]
             preload_on_startup: bool,
             #[serde(default = "default_idle_unload_secs")]
@@ -275,9 +254,7 @@ impl<'de> Deserialize<'de> for Config {
             grammar_enabled: raw.grammar_enabled,
             grammar_model: raw.grammar_model,
             autostart: raw.autostart,
-            directml: raw.directml,
             asr_threads: raw.asr_threads,
-            xnnpack: raw.xnnpack,
             preload_on_startup: raw.preload_on_startup,
             idle_unload_secs: raw.idle_unload_secs,
         })
@@ -295,9 +272,7 @@ impl Default for Config {
             grammar_enabled: false,
             grammar_model: GrammarModelId::default(),
             autostart: true,
-            directml: false,
             asr_threads: 0,
-            xnnpack: default_xnnpack(),
             preload_on_startup: false,
             idle_unload_secs: default_idle_unload_secs(),
         }
@@ -338,15 +313,6 @@ impl Config {
         }
     }
 
-    /// Tray/log label for an `asr_threads` value (`0` = auto).
-    pub fn format_asr_threads(raw: usize) -> String {
-        if raw == 0 {
-            format!("auto ({})", crate::asr::recommended_thread_count())
-        } else {
-            raw.to_string()
-        }
-    }
-
     pub fn load() -> Self {
         let path = super::paths::config_path();
         if !path.exists() {
@@ -382,9 +348,7 @@ mod tests {
         assert!(!cfg.grammar_enabled());
         assert_eq!(cfg.grammar_model(), GrammarModelId::Tiny);
         assert!(cfg.autostart);
-        assert!(!cfg.directml);
         assert_eq!(cfg.asr_threads, 0);
-        assert!(!cfg.xnnpack);
         assert!(!cfg.preload_on_startup);
         assert_eq!(cfg.idle_unload_secs, 600);
     }
@@ -419,9 +383,15 @@ mod tests {
     }
 
     #[test]
-    fn format_asr_threads_labels() {
-        assert_eq!(Config::format_asr_threads(8), "8");
-        assert!(Config::format_asr_threads(0).starts_with("auto ("));
+    fn settings_removed_from_older_versions_are_ignored_and_dropped() {
+        let old = "asr_model = \"parakeet\"\ndirectml = true\nxnnpack = true\nasr_threads = 16\n";
+        let cfg: Config = toml::from_str(old).unwrap();
+        assert_eq!(cfg.asr_threads, 16);
+        let saved = toml::to_string(&cfg).unwrap();
+        assert!(
+            !saved.contains("directml") && !saved.contains("xnnpack"),
+            "{saved}"
+        );
     }
 
     #[test]
@@ -483,13 +453,6 @@ model_tier = "medium"
     #[test]
     fn asr_model_id_parse_parakeet() {
         assert_eq!(AsrModelId::parse("parakeet"), Some(AsrModelId::Parakeet));
-    }
-
-    #[test]
-    fn bundled_models_are_not_directml_compatible() {
-        assert!(!AsrModelId::moonshine(ModelTier::Tiny).compatible_with_directml());
-        #[cfg(feature = "parakeet")]
-        assert!(!AsrModelId::Parakeet.compatible_with_directml());
     }
 
     #[cfg(feature = "cohere")]

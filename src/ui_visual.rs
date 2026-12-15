@@ -12,6 +12,29 @@ pub enum UiPhase {
     RecordingPtt,
     RecordingHandsFree,
     Processing,
+    /// The last dictation produced nothing to paste; the pill turns red for
+    /// [`FAILURE_FLASH_MS`] and then hides on its own.
+    Failed,
+}
+
+/// How long the pill stays red after a failed dictation.
+pub const FAILURE_FLASH_MS: u64 = 1400;
+
+/// Phase the pill shows when the app asks for `requested`. A failure flash is
+/// held until `failure_until_ms` even though the app is already idle again, but
+/// gives way at once to a new dictation.
+pub fn overlay_phase_after(
+    current: UiPhase,
+    requested: UiPhase,
+    now_ms: u64,
+    failure_until_ms: u64,
+) -> UiPhase {
+    let flash_running = current == UiPhase::Failed && now_ms < failure_until_ms;
+    if flash_running && requested == UiPhase::Hidden {
+        UiPhase::Failed
+    } else {
+        requested
+    }
 }
 
 /// Tray icon affordance (coarser than overlay — no PTT vs hands-free split).
@@ -41,7 +64,7 @@ pub fn ui_phase(app: AppState, mic_armed: bool) -> UiPhase {
 
 pub fn tray_icon_state(phase: UiPhase) -> TrayIconState {
     match phase {
-        UiPhase::Hidden => TrayIconState::Idle,
+        UiPhase::Hidden | UiPhase::Failed => TrayIconState::Idle,
         UiPhase::Armed => TrayIconState::Armed,
         UiPhase::RecordingPtt | UiPhase::RecordingHandsFree => TrayIconState::Recording,
         UiPhase::Processing => TrayIconState::Processing,
@@ -71,6 +94,40 @@ pub fn phase_display_scale(phase: UiPhase) -> f32 {
     } else {
         1.0
     }
+}
+
+/// Colour of the pill's moving interior at `(x, y)` in `0..=1` and time `t`
+/// seconds: purple → magenta → muted pink, or dark → bright red after a failure.
+pub fn plasma_rgb(x: f32, y: f32, t: f32, phase: UiPhase) -> (u8, u8, u8) {
+    let speed = match phase {
+        UiPhase::Processing => 0.35,
+        UiPhase::Armed => 0.45,
+        _ => 0.75,
+    };
+    let brightness = match phase {
+        UiPhase::Armed => 0.55,
+        UiPhase::RecordingHandsFree => 1.1,
+        UiPhase::Processing => 0.88,
+        _ => 1.0,
+    };
+    let stops: [(u8, u8, u8); 4] = if phase == UiPhase::Failed {
+        [(30, 0, 6), (96, 8, 16), (164, 26, 30), (214, 66, 58)]
+    } else {
+        [PILL_CORE, PILL_RING_DIM, PILL_RING, PILL_RING_BRIGHT]
+    };
+    let tt = t * speed;
+    let v = (x * 4.8 + tt).sin() + (y * 3.6 - tt * 0.7).sin() + ((x + y) * 3.0 + tt * 0.45).sin();
+    let v = ((v + 2.4) / 4.8).clamp(0.0, 1.0);
+    let v = v * 0.72 + 0.08;
+
+    let base = if v < 0.4 {
+        lerp_rgb(stops[0], stops[1], v / 0.4)
+    } else if v < 0.72 {
+        lerp_rgb(stops[1], stops[2], (v - 0.4) / 0.32)
+    } else {
+        lerp_rgb(stops[2], stops[3], ((v - 0.72) / 0.28).min(1.0))
+    };
+    scale_rgb(base, brightness)
 }
 
 /// Bars in the pill's level meter.
@@ -255,6 +312,64 @@ mod tests {
     fn armed_uses_inactive_scale() {
         assert!((phase_display_scale(UiPhase::Armed) - PILL_INACTIVE_SCALE).abs() < f32::EPSILON);
         assert!((phase_display_scale(UiPhase::RecordingPtt) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn failure_flash_outlasts_the_return_to_idle() {
+        // The app is idle again the moment a dictation fails; the red pill stays.
+        let shown = overlay_phase_after(UiPhase::Failed, UiPhase::Hidden, 1_000, 2_400);
+        assert_eq!(shown, UiPhase::Failed);
+        // ... until its time is up.
+        let shown = overlay_phase_after(UiPhase::Failed, UiPhase::Hidden, 2_400, 2_400);
+        assert_eq!(shown, UiPhase::Hidden);
+    }
+
+    #[test]
+    fn a_new_dictation_replaces_the_failure_flash_at_once() {
+        for next in [
+            UiPhase::Armed,
+            UiPhase::RecordingPtt,
+            UiPhase::RecordingHandsFree,
+        ] {
+            assert_eq!(
+                overlay_phase_after(UiPhase::Failed, next, 1_000, 2_400),
+                next
+            );
+        }
+    }
+
+    #[test]
+    fn hiding_is_immediate_when_nothing_failed() {
+        for current in [UiPhase::Armed, UiPhase::RecordingPtt, UiPhase::Processing] {
+            let shown = overlay_phase_after(current, UiPhase::Hidden, 1_000, 2_400);
+            assert_eq!(shown, UiPhase::Hidden);
+        }
+    }
+
+    #[test]
+    fn failed_pill_is_red_and_every_other_phase_is_purple() {
+        for step in 0..200 {
+            let (x, t) = (step as f32 / 200.0, step as f32 * 0.37);
+            let (r, g, b) = plasma_rgb(x, 0.5, t, UiPhase::Failed);
+            assert!(
+                r > 2 * b && r > 2 * g,
+                "failed pill not red: {:?}",
+                (r, g, b)
+            );
+            for phase in [UiPhase::Armed, UiPhase::RecordingPtt, UiPhase::Processing] {
+                let (r, g, b) = plasma_rgb(x, 0.5, t, phase);
+                assert!(
+                    2 * b > r && b > g,
+                    "{phase:?} pill not purple: {:?}",
+                    (r, g, b)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failure_does_not_change_the_tray_icon() {
+        assert_eq!(tray_icon_state(UiPhase::Failed), TrayIconState::Idle);
     }
 
     #[test]

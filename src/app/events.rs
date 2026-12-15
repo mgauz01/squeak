@@ -22,10 +22,6 @@ pub enum UserAction {
     /// Grammar profile: `off`, `tiny`, `coedit`, or `llama` (feature-gated).
     SetGrammarProfile(String),
     ToggleAutostart(bool),
-    ToggleDirectMl(bool),
-    ToggleXnnpack(bool),
-    /// `0` = auto (logical cores, capped).
-    SetAsrThreads(usize),
     CheckForUpdates,
 }
 

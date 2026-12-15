@@ -34,9 +34,9 @@ use crate::overlay_grow::{
 };
 use crate::overlay_raster::{apply_coverage_mask, pill_coverage_mask};
 use crate::ui_visual::{
-    lerp_rgb, phase_display_scale, phase_uses_grow_animation, processing_bar_heights,
-    ptt_hold_fraction, scale_rgb, ui_phase, volume_bar_heights, volume_bar_heights_from_levels,
-    UiPhase, VOLUME_BAR_COUNT, VOLUME_BAR_RGB,
+    lerp_rgb, overlay_phase_after, phase_display_scale, phase_uses_grow_animation, plasma_rgb,
+    processing_bar_heights, ptt_hold_fraction, ui_phase, volume_bar_heights,
+    volume_bar_heights_from_levels, UiPhase, FAILURE_FLASH_MS, VOLUME_BAR_COUNT, VOLUME_BAR_RGB,
 };
 
 const WM_APP_OVERLAY_CMD: u32 = WM_APP + 1;
@@ -60,6 +60,8 @@ const PLASMA_STRIPS: i32 = 24;
 pub enum OverlayCommand {
     SetPhase(UiPhase),
     AsrReady,
+    /// The dictation just ended without anything to paste.
+    Failure,
 }
 
 struct OverlayWindowState {
@@ -98,6 +100,8 @@ struct OverlayWindowState {
     /// Last observed audio callback sequence number, for stale-level decay.
     last_meter_seq: u64,
     stale_meter_ticks: u32,
+    /// Tick count at which a failure flash ends and the pill hides itself.
+    failure_until_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,7 +161,7 @@ fn meter_bar_heights(state: &OverlayWindowState, now_ms: u64) -> [i32; VOLUME_BA
             }
         }
         UiPhase::Processing => processing_bar_heights(now_ms, dot, max_height),
-        UiPhase::Hidden | UiPhase::Armed => [dot; VOLUME_BAR_COUNT],
+        UiPhase::Hidden | UiPhase::Armed | UiPhase::Failed => [dot; VOLUME_BAR_COUNT],
     }
 }
 
@@ -188,6 +192,12 @@ pub fn set_phase(tx: &Sender<OverlayCommand>, phase: UiPhase) {
 }
 
 /// ASR finished loading — complete the horizontal grow-in animation.
+/// Turn the pill red for a moment: the dictation produced nothing to paste.
+pub fn flash_failure(tx: &Sender<OverlayCommand>) {
+    let _ = tx.send(OverlayCommand::Failure);
+    wake_overlay();
+}
+
 pub fn signal_asr_ready(tx: &Sender<OverlayCommand>) {
     let _ = tx.send(OverlayCommand::AsrReady);
     wake_overlay();
@@ -274,6 +284,7 @@ unsafe fn run_overlay(
         timer_active: false,
         last_meter_seq: 0,
         stale_meter_ticks: 0,
+        failure_until_ms: 0,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
     OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Release);
@@ -309,6 +320,12 @@ unsafe fn drain_overlay_commands(hwnd: HWND, cmd_rx: &Receiver<OverlayCommand>) 
         match cmd {
             OverlayCommand::SetPhase(phase) => apply_overlay_phase(hwnd, phase),
             OverlayCommand::AsrReady => apply_asr_ready(hwnd),
+            OverlayCommand::Failure => {
+                if let Some(state) = overlay_state_mut(hwnd) {
+                    state.failure_until_ms = GetTickCount64() + FAILURE_FLASH_MS;
+                }
+                apply_overlay_phase(hwnd, UiPhase::Failed);
+            }
         }
     }
 }
@@ -320,7 +337,7 @@ fn pill_corner_for_size(width: i32, height: i32) -> i32 {
 fn base_pill_width(state: &OverlayWindowState, now_ms: u64) -> i32 {
     match state.phase {
         UiPhase::Hidden => PILL_MIN_WIDTH,
-        UiPhase::Processing => OVERLAY_WIDTH,
+        UiPhase::Processing | UiPhase::Failed => OVERLAY_WIDTH,
         UiPhase::Armed | UiPhase::RecordingPtt | UiPhase::RecordingHandsFree => {
             let allow_full_grow = !matches!(state.phase, UiPhase::Armed);
             let frac = recording_width_fraction(
@@ -408,12 +425,17 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
     let Some(state) = overlay_state_mut(hwnd) else {
         return;
     };
+    let now = GetTickCount64();
+    let phase = overlay_phase_after(state.phase, phase, now, state.failure_until_ms);
     if state.phase == phase {
         return;
     }
     let prev = state.phase;
     state.phase = phase;
-    begin_scale_transition(state, phase_display_scale(phase), GetTickCount64());
+    // The interior colour depends on the phase: repaint it now, not at the
+    // next 100 ms refresh.
+    state.last_plasma_update = 0;
+    begin_scale_transition(state, phase_display_scale(phase), now);
 
     match phase {
         UiPhase::Hidden => {
@@ -428,8 +450,9 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
         UiPhase::Armed
         | UiPhase::RecordingPtt
         | UiPhase::RecordingHandsFree
-        | UiPhase::Processing => {
-            if prev == UiPhase::Hidden && phase != UiPhase::Processing {
+        | UiPhase::Processing
+        | UiPhase::Failed => {
+            if prev == UiPhase::Hidden && phase_uses_grow_animation(phase) {
                 reset_recording_grow(state);
             }
             if !state.timer_active && SetTimer(hwnd, ANIM_TIMER_ID, ANIM_MS, None) != 0 {
@@ -534,8 +557,14 @@ unsafe extern "system" fn overlay_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
+            let now = GetTickCount64();
+            let flash_over = overlay_state_mut(hwnd).is_some_and(|state| {
+                state.phase == UiPhase::Failed && now >= state.failure_until_ms
+            });
+            if flash_over {
+                apply_overlay_phase(hwnd, UiPhase::Hidden);
+            }
             if let Some(state) = overlay_state_mut(hwnd) {
-                let now = GetTickCount64();
                 if matches!(
                     state.phase,
                     UiPhase::RecordingPtt | UiPhase::RecordingHandsFree
@@ -815,8 +844,11 @@ unsafe fn paint_overlay(
         let _ = FillRect(hdc, &strip, brush);
     }
 
-    // Subtle top gloss (3D dome highlight) + bottom ambient shade.
-    paint_gloss(hdc, inner, state);
+    // Subtle top gloss (3D dome highlight) + bottom ambient shade. The gloss is
+    // lavender, so it is left off the red failure pill.
+    if state.phase != UiPhase::Failed {
+        paint_gloss(hdc, inner, state);
+    }
 
     let shade_h = 3;
     if state.cached_shade_brush.is_invalid() {
@@ -840,34 +872,6 @@ unsafe fn paint_overlay(
     }
 
     let _ = SelectClipRgn(hdc, HRGN::default());
-}
-
-/// Darker, inset plasma palette (purple → magenta → muted pink).
-fn plasma_rgb(x: f32, y: f32, t: f32, phase: UiPhase) -> (u8, u8, u8) {
-    let speed = match phase {
-        UiPhase::Processing => 0.35,
-        UiPhase::Armed => 0.45,
-        _ => 0.75,
-    };
-    let brightness = match phase {
-        UiPhase::Armed => 0.55,
-        UiPhase::RecordingHandsFree => 1.1,
-        UiPhase::Processing => 0.88,
-        _ => 1.0,
-    };
-    let tt = t * speed;
-    let v = (x * 4.8 + tt).sin() + (y * 3.6 - tt * 0.7).sin() + ((x + y) * 3.0 + tt * 0.45).sin();
-    let v = ((v + 2.4) / 4.8).clamp(0.0, 1.0);
-    let v = v * 0.72 + 0.08;
-
-    let base = if v < 0.4 {
-        lerp_rgb((14, 0, 22), (48, 0, 58), v / 0.4)
-    } else if v < 0.72 {
-        lerp_rgb((48, 0, 58), (98, 10, 82), (v - 0.4) / 0.32)
-    } else {
-        lerp_rgb((98, 10, 82), (150, 40, 118), ((v - 0.72) / 0.28).min(1.0))
-    };
-    scale_rgb(base, brightness)
 }
 
 /// Bottom-edge fill showing Win+Ctrl hold progress toward PTT (armed only).
