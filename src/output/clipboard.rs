@@ -1,3 +1,6 @@
+use std::thread;
+use std::time::Duration;
+
 use thiserror::Error;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
@@ -5,6 +8,9 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
+
+const OPEN_CLIPBOARD_RETRIES: u32 = 8;
+const OPEN_CLIPBOARD_RETRY_MS: u64 = 15;
 
 #[derive(Debug, Error)]
 pub enum ClipboardError {
@@ -83,8 +89,22 @@ fn text_to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Retry `OpenClipboard` briefly so transient locks from Windows Clipboard
+/// History or Chromium/Electron clipboard listeners do not drop dictations.
 unsafe fn open_clipboard() -> Result<(), ClipboardError> {
-    OpenClipboard(HWND::default()).map_err(|e| clipboard_err("OpenClipboard", e))
+    let mut last_err = None;
+    for attempt in 0..OPEN_CLIPBOARD_RETRIES {
+        match OpenClipboard(HWND::default()) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < OPEN_CLIPBOARD_RETRIES {
+                    thread::sleep(Duration::from_millis(OPEN_CLIPBOARD_RETRY_MS));
+                }
+            }
+        }
+    }
+    Err(clipboard_err("OpenClipboard", last_err.unwrap()))
 }
 
 fn clipboard_err(op: &str, err: windows::core::Error) -> ClipboardError {
