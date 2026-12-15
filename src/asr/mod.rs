@@ -33,10 +33,7 @@ pub use model_download::{
     ensure_model, model_dir, model_is_complete, DownloadProgress, REQUIRED_MODEL_FILES,
 };
 #[cfg(windows)]
-pub use moonshine::{
-    configure_ort_runtime, is_likely_directml_inference_error, ort_accelerator_summary,
-    xnnpack_available, MoonshineEngine,
-};
+pub use moonshine::{configure_ort_runtime, MoonshineEngine};
 #[cfg(all(windows, feature = "parakeet"))]
 pub use parakeet::ParakeetEngine;
 #[cfg(windows)]

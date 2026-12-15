@@ -10,9 +10,7 @@ use crate::app::pipeline::{self, Transcript};
 use crate::app::single_instance::SingleInstance;
 use crate::app::state::{is_update_blocked_state, AppState, StateMachine, TransitionError};
 use crate::app::{AppEvent, UserAction};
-use crate::asr::{
-    model_dir, model_is_complete, ort_accelerator_summary, AsrWorker, AsrWorkerConfig,
-};
+use crate::asr::{model_dir, model_is_complete, AsrWorker, AsrWorkerConfig};
 use crate::audio::{AudioCapture, AudioError, AudioLevelMeter};
 use crate::config::{AsrModelId, Config, GrammarModelId};
 use crate::hotkeys;
@@ -114,17 +112,9 @@ impl AppRuntime {
         eprintln!("Hold Win+Ctrl to dictate. Shift+Alt+Z pastes last transcript. Purple pill in the taskbar = Squeak running.");
         let model = self.config.asr_model();
         eprintln!(
-            "Using {} on {} ({} threads) — tray → Speech model to change.",
-            model.tray_summary(),
-            ort_accelerator_summary(model, self.config.directml, self.config.xnnpack),
-            self.config.asr_thread_count()
+            "Using {} — tray → Speech model to change.",
+            model.tray_summary()
         );
-        if self.config.directml && !model.compatible_with_directml() {
-            eprintln!(
-                "Note: DirectML is not yet supported for bundled Squeak models (ONNX Slice ops fail on GPU). \
-                 ASR runs on CPU — set directml = false in config.toml or keep it; behavior is the same today."
-            );
-        }
         info!("Squeak running — hold Win+Ctrl to dictate, Shift+Alt+Z to paste last");
 
         while self.running.load(Ordering::Relaxed) {
@@ -193,18 +183,6 @@ impl AppRuntime {
             return self.handle_set_grammar_profile(key);
         }
 
-        if let AppEvent::UserAction(UserAction::SetAsrThreads(threads)) = event {
-            return self.handle_set_asr_threads(threads);
-        }
-
-        if let AppEvent::UserAction(UserAction::ToggleDirectMl(enabled)) = event {
-            return self.handle_toggle_directml(enabled);
-        }
-
-        if let AppEvent::UserAction(UserAction::ToggleXnnpack(enabled)) = event {
-            return self.handle_toggle_xnnpack(enabled);
-        }
-
         if let AppEvent::UserAction(UserAction::ToggleAutostart(enabled)) = event {
             return self.handle_toggle_autostart(enabled);
         }
@@ -214,7 +192,12 @@ impl AppRuntime {
         }
 
         if matches!(event, AppEvent::ArmRecording) {
-            return self.arm_recording();
+            let armed = self.arm_recording();
+            if armed.is_err() {
+                // No microphone: without this the keys appear to do nothing.
+                overlay::flash_failure(&self.overlay_tx);
+            }
+            return armed;
         }
 
         if matches!(event, AppEvent::DisarmRecording) {
@@ -329,56 +312,6 @@ impl AppRuntime {
         Ok(())
     }
 
-    fn handle_set_asr_threads(&mut self, threads: usize) -> Result<(), RuntimeError> {
-        if self.config.asr_threads == threads {
-            return Ok(());
-        }
-        self.config.asr_threads = threads;
-        self.save_config()?;
-        let label = Config::format_asr_threads(threads);
-        eprintln!("ASR CPU threads set to {label}. Reloading speech model…");
-        info!("ASR threads set to {label}");
-        self.reload_asr_runtime()
-    }
-
-    fn handle_toggle_directml(&mut self, enabled: bool) -> Result<(), RuntimeError> {
-        if !self.update_bool_config(enabled, |c| c.directml, |c, v| c.directml = v)? {
-            return Ok(());
-        }
-        let model = self.config.asr_model();
-        if enabled && !model.compatible_with_directml() {
-            eprintln!(
-                "DirectML enabled, but {} does not support GPU acceleration yet; ASR stays on CPU.",
-                model.tray_summary()
-            );
-        } else {
-            eprintln!(
-                "DirectML {}. Reloading speech model…",
-                if enabled { "enabled" } else { "disabled" }
-            );
-        }
-        info!("DirectML {}", if enabled { "enabled" } else { "disabled" });
-        self.reload_asr_runtime()
-    }
-
-    fn handle_toggle_xnnpack(&mut self, enabled: bool) -> Result<(), RuntimeError> {
-        if !self.update_bool_config(enabled, |c| c.xnnpack, |c, v| c.xnnpack = v)? {
-            return Ok(());
-        }
-        if enabled && !crate::asr::xnnpack_available() {
-            eprintln!(
-                "XNNPACK enabled in config, but this ONNX Runtime build has no XNNPACK provider; using CPU."
-            );
-        } else {
-            eprintln!(
-                "XNNPACK {}. Reloading speech model…",
-                if enabled { "enabled" } else { "disabled" }
-            );
-        }
-        info!("XNNPACK {}", if enabled { "enabled" } else { "disabled" });
-        self.reload_asr_runtime()
-    }
-
     fn handle_toggle_autostart(&mut self, enabled: bool) -> Result<(), RuntimeError> {
         if !self.update_bool_config(enabled, |c| c.autostart, |c, v| c.autostart = v)? {
             return Ok(());
@@ -418,17 +351,6 @@ impl AppRuntime {
         set(&mut self.config, enabled);
         self.save_config()?;
         Ok(true)
-    }
-
-    fn reload_asr_runtime(&mut self) -> Result<(), RuntimeError> {
-        let ort = AsrWorkerConfig::from_app_config(&self.config);
-        let model = self.config.asr_model();
-        self.asr
-            .apply_ort_config(ort, model)
-            .map_err(|e| RuntimeError::Message(e.to_string()))?;
-        self.asr
-            .preload_in_background(model, Some(self.event_tx.clone()));
-        Ok(())
     }
 
     fn handle_paste_last(&self) -> Result<(), RuntimeError> {
@@ -593,6 +515,14 @@ impl AppRuntime {
         self.state
             .apply(AppEvent::DeliveryComplete)
             .map_err(RuntimeError::State)?;
+        let pasted = matches!(
+            outcome,
+            DeliveryOutcome::Injected | DeliveryOutcome::PastedViaClipboard
+        );
+        if !pasted {
+            // Nothing appeared at the cursor: say so on the pill before it hides.
+            overlay::flash_failure(&self.overlay_tx);
+        }
         self.sync_ui();
         match outcome {
             DeliveryOutcome::Injected | DeliveryOutcome::PastedViaClipboard => {
@@ -601,7 +531,10 @@ impl AppRuntime {
                     "Transcript pasted ({total_ms} ms: capture {capture_ms}, ASR {asr_ms} ({rt_speedup:.1}x RT), paste {deliver_ms}; audio {trimmed_audio_ms} ms)."
                 );
             }
-            DeliveryOutcome::CopiedToClipboard | DeliveryOutcome::SavedOnly => {}
+            DeliveryOutcome::CopiedToClipboard | DeliveryOutcome::SavedOnly => {
+                // The text is on the clipboard or waiting for Shift+Alt+Z.
+                warn!("Transcript was not pasted ({outcome:?})");
+            }
         }
         info!("Delivery finished ({outcome:?})");
         Ok(())
@@ -619,6 +552,9 @@ impl AppRuntime {
         self.state
             .apply(AppEvent::DismissError)
             .map_err(RuntimeError::State)?;
+        // The app is ready for the next dictation at once; the pill stays up,
+        // red, long enough to show that this one produced nothing.
+        overlay::flash_failure(&self.overlay_tx);
         self.sync_ui();
         Ok(())
     }

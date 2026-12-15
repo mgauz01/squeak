@@ -8,7 +8,6 @@ use tracing::info;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::app::{AppEvent, UserAction};
-use crate::asr::recommended_thread_count;
 use crate::config::{AsrModelId, Config, GrammarModelId};
 use crate::ui_visual::{tray_icon_rgba, tray_icon_state, TrayIconState, UiPhase};
 
@@ -32,9 +31,6 @@ pub struct TrayInit {
     pub asr_model: AsrModelId,
     pub grammar_enabled: bool,
     pub grammar_model: GrammarModelId,
-    pub directml: bool,
-    pub xnnpack: bool,
-    pub asr_threads: usize,
     pub autostart: bool,
 }
 
@@ -44,9 +40,6 @@ impl TrayInit {
             asr_model: config.asr_model(),
             grammar_enabled: config.grammar_enabled(),
             grammar_model: config.grammar_model(),
-            directml: config.directml,
-            xnnpack: config.xnnpack,
-            asr_threads: config.asr_threads,
             autostart: config.autostart,
         }
     }
@@ -190,42 +183,6 @@ fn run_tray(
         &mut model_ids,
     )?;
 
-    let threads_menu = Submenu::new("ASR CPU threads", true);
-    let mut thread_ids = Vec::new();
-    let auto_threads = recommended_thread_count();
-    append_checked_choice(
-        &threads_menu,
-        &format!("Auto ({auto_threads} threads)"),
-        0,
-        init.asr_threads,
-        &mut thread_ids,
-    )?;
-    for n in [4_usize, 8, 16] {
-        append_checked_choice(
-            &threads_menu,
-            &format!("{n} threads"),
-            n,
-            init.asr_threads,
-            &mut thread_ids,
-        )?;
-    }
-
-    let directml_item = CheckMenuItem::new(
-        "Use DirectML (GPU, Moonshine only)",
-        true,
-        init.directml,
-        None,
-    );
-    let directml_id = directml_item.id().clone();
-
-    let xnnpack_item = CheckMenuItem::new(
-        "Use XNNPACK CPU kernels (experimental)",
-        true,
-        init.xnnpack,
-        None,
-    );
-    let xnnpack_id = xnnpack_item.id().clone();
-
     let autostart_item = CheckMenuItem::new("Start with Windows", true, init.autostart, None);
     let autostart_id = autostart_item.id().clone();
 
@@ -235,8 +192,6 @@ fn run_tray(
     let check_updates_item = MenuItem::new("Check for updates…", true, None);
     let check_updates_id = check_updates_item.id().clone();
 
-    let directml_on = AtomicBool::new(init.directml);
-    let xnnpack_on = AtomicBool::new(init.xnnpack);
     let autostart_on = AtomicBool::new(init.autostart);
 
     #[cfg(not(any(feature = "gec-tiny", feature = "gec-coedit", feature = "gec-llama")))]
@@ -272,9 +227,6 @@ fn run_tray(
     menu.append(&model_menu)?;
     #[cfg(any(feature = "gec-tiny", feature = "gec-coedit", feature = "gec-llama"))]
     menu.append(&grammar_menu)?;
-    menu.append(&threads_menu)?;
-    menu.append(&directml_item)?;
-    menu.append(&xnnpack_item)?;
     menu.append(&autostart_item)?;
     menu.append(&open_config_item)?;
     menu.append(&check_updates_item)?;
@@ -319,35 +271,6 @@ fn run_tray(
                     return;
                 }
             }
-            for (id, threads) in &thread_ids {
-                if *id == event.id() {
-                    let _ = event_tx_menu
-                        .send(AppEvent::UserAction(UserAction::SetAsrThreads(*threads)));
-                    eprintln!(
-                        "Setting ASR CPU threads to {}…",
-                        Config::format_asr_threads(*threads)
-                    );
-                    return;
-                }
-            }
-            if directml_id == event.id() {
-                on_bool_toggle(
-                    "DirectML",
-                    &directml_on,
-                    &event_tx_menu,
-                    UserAction::ToggleDirectMl,
-                );
-                return;
-            }
-            if xnnpack_id == event.id() {
-                on_bool_toggle(
-                    "XNNPACK",
-                    &xnnpack_on,
-                    &event_tx_menu,
-                    UserAction::ToggleXnnpack,
-                );
-                return;
-            }
             if autostart_id == event.id() {
                 on_bool_toggle(
                     "start with Windows",
@@ -373,7 +296,7 @@ fn run_tray(
             "Squeak is in the system tray (purple pill icon). Dictation shows a pill at the bottom center of the screen."
         );
         eprintln!(
-            "Speech model: {}. Tray → Speech model / ASR CPU threads to change settings.",
+            "Speech model: {}. Tray → Speech model to change it.",
             init.asr_model.tray_summary()
         );
 
