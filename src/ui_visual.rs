@@ -83,28 +83,27 @@ const VOLUME_NOISE_FLOOR: f32 = 0.06;
 
 /// Bar heights in px driven by a 10-bin live audio history.
 ///
-/// Each bar reflects recent microphone energy (so syllables and pauses ripple
-/// across the pill even during long continuous speech), shaped by a gentle
-/// center-tallest envelope and subtle per-bar motion.
+/// `levels` are already noise-gated and auto-gained to `0..=1` by
+/// `AudioLevelMeter`, so even quiet laptop mics drive bold, clear bar motion
+/// while pauses drop cleanly back to dots.
 pub fn volume_bar_heights_from_levels(
     levels: [f32; VOLUME_BAR_COUNT],
     time_ms: u64,
     dot: i32,
     max_height: i32,
 ) -> [i32; VOLUME_BAR_COUNT] {
+    const HISTORY_FLOOR: f32 = 0.02;
     let span = (max_height - dot).max(0) as f32;
     let t = time_ms as f64 / 1000.0;
     let mid = (VOLUME_BAR_COUNT - 1) as f32 / 2.0;
 
     std::array::from_fn(|i| {
-        let voice = ((levels[i] - VOLUME_NOISE_FLOOR) / (1.0 - VOLUME_NOISE_FLOOR))
-            .clamp(0.0, 1.0)
-            .powf(0.75);
+        let voice = ((levels[i] - HISTORY_FLOOR) / (1.0 - HISTORY_FLOOR)).clamp(0.0, 1.0);
         let x = (i as f32 - mid) / mid;
-        let envelope = 1.0 - 0.35 * x * x;
+        let envelope = 1.0 - 0.28 * x * x;
         let rate = 5.0 + 1.7 * (i % 4) as f64;
         let sway = 0.5 + 0.5 * (t * rate + i as f64 * 1.9).sin() as f32;
-        let gain = envelope * (0.65 + 0.35 * sway);
+        let gain = envelope * (0.78 + 0.22 * sway);
         dot + (voice * gain * span).round() as i32
     })
 }
