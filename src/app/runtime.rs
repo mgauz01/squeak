@@ -1,8 +1,6 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
-
 use std::time::Instant;
 
 use crossbeam_channel::Receiver;
@@ -132,20 +130,21 @@ impl AppRuntime {
         info!("Squeak running — hold Win+Ctrl to dictate, Shift+Alt+Z to paste last");
 
         while self.running.load(Ordering::Relaxed) {
-            match self.events.recv_timeout(Duration::from_millis(16)) {
+            match self.events.recv() {
                 Ok(event) => {
                     if let Err(err) = self.handle_event(event) {
                         eprintln!("Squeak error: {err}");
                         warn!("event error: {err}");
                     }
                 }
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                Err(_) => break,
             }
         }
 
         self.running.store(false, Ordering::Relaxed);
         hotkeys::shutdown_hotkeys();
+        overlay::shutdown();
+        tray::shutdown();
         Ok(())
     }
 

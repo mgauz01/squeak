@@ -1,8 +1,8 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tracing::info;
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -12,7 +12,14 @@ use crate::asr::recommended_thread_count;
 use crate::config::{AsrModelId, Config, GrammarModelId};
 use crate::ui_visual::{tray_icon_rgba, tray_icon_state, TrayIconState, UiPhase};
 
-use windows::Win32::UI::WindowsAndMessaging::MSG;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, GetMessageW, PostThreadMessageW, TranslateMessage, MSG, WM_APP, WM_QUIT,
+};
+
+const WM_APP_TRAY_WAKE: u32 = WM_APP + 2;
+static TRAY_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -64,6 +71,21 @@ pub fn spawn(
 
 pub fn set_phase(tx: &Sender<TrayCommand>, phase: UiPhase) {
     let _ = tx.send(TrayCommand::SetPhase(phase));
+    let tid = TRAY_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_APP_TRAY_WAKE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+pub fn shutdown() {
+    let tid = TRAY_THREAD_ID.load(Ordering::Acquire);
+    if tid != 0 {
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn build_tray_icon(state: TrayIconState) -> Result<Icon, Box<dyn std::error::Error>> {
@@ -344,6 +366,8 @@ fn run_tray(
             }
         }));
 
+        TRAY_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
+
         info!("Tray icon ready");
         eprintln!(
             "Squeak is in the system tray (purple pill icon). Dictation shows a pill at the bottom center of the screen."
@@ -353,23 +377,31 @@ fn run_tray(
             init.asr_model.tray_summary()
         );
 
-        while running.load(Ordering::Relaxed) {
-            dispatch_pending_messages(&mut msg);
-
-            match status_rx.recv_timeout(std::time::Duration::from_millis(10)) {
-                Ok(TrayCommand::SetPhase(phase)) => {
-                    let next = tray_icon_state(phase);
-                    if next != current_icon {
-                        current_icon = next;
-                        if let Ok(icon) = build_tray_icon(current_icon) {
-                            let _ = tray.set_icon(Some(icon));
-                        }
+        let apply_pending = |current_icon: &mut TrayIconState| {
+            for TrayCommand::SetPhase(phase) in status_rx.try_iter() {
+                let next = tray_icon_state(phase);
+                if next != *current_icon {
+                    *current_icon = next;
+                    if let Ok(icon) = build_tray_icon(*current_icon) {
+                        let _ = tray.set_icon(Some(icon));
                     }
                 }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
             }
+        };
+
+        apply_pending(&mut current_icon);
+
+        while running.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).into() {
+            if msg.message == WM_APP_TRAY_WAKE {
+                apply_pending(&mut current_icon);
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            apply_pending(&mut current_icon);
         }
+
+        TRAY_THREAD_ID.store(0, Ordering::Release);
     }
 
     Ok(())

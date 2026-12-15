@@ -1,28 +1,28 @@
 //! Primary-monitor recording/processing pill overlay (U9).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::{Receiver, Sender};
 use tracing::info;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, ReleaseDC, SelectClipRgn, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HRGN, MONITORINFO,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, MonitorFromPoint,
+    ReleaseDC, SelectClipRgn, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HRGN, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetSystemMetrics, GetWindowLongPtrW,
-    GetWindowRect, PeekMessageW, RegisterClassW, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, TranslateMessage, UpdateLayeredWindow, GWLP_USERDATA, HWND_TOPMOST, MSG, PM_REMOVE,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, ULW_ALPHA,
-    WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowRect, KillTimer, PostMessageW, RegisterClassW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
+    GWLP_USERDATA, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SW_HIDE, SW_SHOW, ULW_ALPHA, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::app::AppState;
@@ -34,9 +34,12 @@ use crate::overlay_grow::{
 use crate::overlay_raster::{apply_coverage_mask, pill_coverage_mask};
 use crate::ui_visual::{
     lerp_rgb, phase_display_scale, phase_uses_grow_animation, processing_bar_heights,
-    ptt_hold_fraction, scale_rgb, ui_phase, volume_bar_heights, UiPhase, VOLUME_BAR_COUNT,
-    VOLUME_BAR_RGB,
+    ptt_hold_fraction, scale_rgb, ui_phase, volume_bar_heights, volume_bar_heights_from_levels,
+    UiPhase, VOLUME_BAR_COUNT, VOLUME_BAR_RGB,
 };
+
+const WM_APP_OVERLAY_CMD: u32 = WM_APP + 1;
+static OVERLAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 const LAYERED_BLEND: BLENDFUNCTION = BLENDFUNCTION {
     BlendOp: AC_SRC_OVER as u8,
@@ -87,8 +90,13 @@ struct OverlayWindowState {
     /// Reusable layered bitmap (DIB section + DC) — avoids allocation on every frame.
     cached_layer: Option<LayeredBitmap>,
     cached_layer_size: (i32, i32),
-    /// ponytail: skip InvalidateRect when visual state unchanged between timer ticks.
+    /// Skip repaint when visual state is unchanged between timer ticks.
     last_paint_fp: Option<OverlayPaintFp>,
+    /// Track whether the animation timer is currently armed (off when hidden).
+    timer_active: bool,
+    /// Last observed audio callback sequence number, for stale-level decay.
+    last_meter_seq: u64,
+    stale_meter_ticks: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,7 +104,7 @@ struct OverlayPaintFp {
     phase: UiPhase,
     width: i32,
     height: i32,
-    plasma_ms: u64,
+    plasma_bucket: u64,
     bars: [i32; VOLUME_BAR_COUNT],
     ptt_milli: u16,
 }
@@ -108,11 +116,8 @@ fn overlay_paint_fp(state: &OverlayWindowState, now: u64) -> OverlayPaintFp {
     } else {
         0
     };
-    let plasma_ms = if matches!(
-        state.phase,
-        UiPhase::Armed | UiPhase::RecordingPtt | UiPhase::RecordingHandsFree
-    ) {
-        state.last_plasma_update
+    let plasma_bucket = if state.phase != UiPhase::Hidden {
+        now / 100
     } else {
         0
     };
@@ -120,7 +125,7 @@ fn overlay_paint_fp(state: &OverlayWindowState, now: u64) -> OverlayPaintFp {
         phase: state.phase,
         width: state.current_width,
         height: state.current_height,
-        plasma_ms,
+        plasma_bucket,
         bars,
         ptt_milli,
     }
@@ -133,14 +138,19 @@ fn meter_bar_metrics(pill_height: i32) -> (i32, i32) {
     (dot, (inner_h - 8).max(dot))
 }
 
-/// Current height of every level-meter bar: live mic level while recording,
-/// a travelling pulse while transcribing, resting dots otherwise.
+/// Current height of every level-meter bar: live scrolling speech history while
+/// recording, a travelling pulse while transcribing, resting dots otherwise.
 fn meter_bar_heights(state: &OverlayWindowState, now_ms: u64) -> [i32; VOLUME_BAR_COUNT] {
     let (dot, max_height) = meter_bar_metrics(state.current_height);
     match state.phase {
         UiPhase::RecordingPtt | UiPhase::RecordingHandsFree => {
-            let level = state.meter.bar_levels().into_iter().fold(0.0, f32::max);
-            volume_bar_heights(level, now_ms, dot, max_height)
+            let history = state.meter.history_levels();
+            if history.iter().any(|&v| v > 0.0) {
+                volume_bar_heights_from_levels(history, now_ms, dot, max_height)
+            } else {
+                let level = state.meter.bar_levels().into_iter().fold(0.0, f32::max);
+                volume_bar_heights(level, now_ms, dot, max_height)
+            }
         }
         UiPhase::Processing => processing_bar_heights(now_ms, dot, max_height),
         UiPhase::Hidden | UiPhase::Armed => [dot; VOLUME_BAR_COUNT],
@@ -170,11 +180,37 @@ pub fn sync(tx: &Sender<OverlayCommand>, app: AppState, mic_armed: bool) {
 /// Push overlay phase directly (e.g. show pill as soon as Win+Ctrl is pressed).
 pub fn set_phase(tx: &Sender<OverlayCommand>, phase: UiPhase) {
     let _ = tx.send(OverlayCommand::SetPhase(phase));
+    wake_overlay();
 }
 
 /// ASR finished loading — complete the horizontal grow-in animation.
 pub fn signal_asr_ready(tx: &Sender<OverlayCommand>) {
     let _ = tx.send(OverlayCommand::AsrReady);
+    wake_overlay();
+}
+
+/// Wake the blocking overlay message loop so it exits cleanly on shutdown.
+pub fn shutdown() {
+    let raw = OVERLAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn wake_overlay() {
+    let raw = OVERLAY_HWND.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(
+                HWND(raw as *mut _),
+                WM_APP_OVERLAY_CMD,
+                WPARAM(0),
+                LPARAM(0),
+            );
+        }
+    }
 }
 
 unsafe fn run_overlay(
@@ -231,38 +267,46 @@ unsafe fn run_overlay(
         cached_layer: None,
         cached_layer_size: (0, 0),
         last_paint_fp: None,
+        timer_active: false,
+        last_meter_seq: 0,
+        stale_meter_ticks: 0,
     });
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize);
+    OVERLAY_HWND.store(hwnd.0 as isize, Ordering::Release);
 
     let _ = ShowWindow(hwnd, SW_HIDE);
-    if SetTimer(hwnd, ANIM_TIMER_ID, ANIM_MS, None) == 0 {
-        return Err("overlay SetTimer failed".into());
-    }
 
     info!("Recording overlay ready");
     eprintln!("When you dictate, a pill indicator appears at the bottom center of your screen.");
 
-    let mut msg = MSG::default();
-    while running.load(Ordering::Relaxed) {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).into() {
-            if msg.message == WM_DESTROY {
-                free_overlay_state(hwnd);
-                return Ok(());
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    // Drain any commands queued before OVERLAY_HWND was published.
+    drain_overlay_commands(hwnd, &cmd_rx);
 
-        match cmd_rx.recv_timeout(std::time::Duration::from_millis(16)) {
-            Ok(OverlayCommand::SetPhase(phase)) => apply_overlay_phase(hwnd, phase),
-            Ok(OverlayCommand::AsrReady) => apply_asr_ready(hwnd),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+    let mut msg = MSG::default();
+    while running.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).into() {
+        if msg.message == WM_APP_OVERLAY_CMD {
+            drain_overlay_commands(hwnd, &cmd_rx);
+            continue;
         }
+        if msg.message == WM_DESTROY {
+            break;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
+    OVERLAY_HWND.store(0, Ordering::Release);
     free_overlay_state(hwnd);
     Ok(())
+}
+
+unsafe fn drain_overlay_commands(hwnd: HWND, cmd_rx: &Receiver<OverlayCommand>) {
+    for cmd in cmd_rx.try_iter() {
+        match cmd {
+            OverlayCommand::SetPhase(phase) => apply_overlay_phase(hwnd, phase),
+            OverlayCommand::AsrReady => apply_asr_ready(hwnd),
+        }
+    }
 }
 
 fn pill_corner_for_size(width: i32, height: i32) -> i32 {
@@ -345,7 +389,7 @@ unsafe fn update_pill_geometry(hwnd: HWND, state: &mut OverlayWindowState) {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        let _ = InvalidateRect(hwnd, None, false);
+        present_layered_overlay(hwnd);
     }
 }
 
@@ -370,6 +414,11 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
     match phase {
         UiPhase::Hidden => {
             state.last_paint_fp = None;
+            state.stale_meter_ticks = 0;
+            if state.timer_active {
+                let _ = KillTimer(hwnd, ANIM_TIMER_ID);
+                state.timer_active = false;
+            }
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         UiPhase::Armed
@@ -379,9 +428,14 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
             if prev == UiPhase::Hidden && phase != UiPhase::Processing {
                 reset_recording_grow(state);
             }
+            if !state.timer_active && SetTimer(hwnd, ANIM_TIMER_ID, ANIM_MS, None) != 0 {
+                state.timer_active = true;
+            }
+            state.last_meter_seq = state.meter.update_seq();
+            state.stale_meter_ticks = 0;
             let _ = ShowWindow(hwnd, SW_SHOW);
             update_pill_geometry(hwnd, state);
-            let _ = InvalidateRect(hwnd, None, false);
+            present_layered_overlay(hwnd);
         }
     }
 }
@@ -396,7 +450,7 @@ unsafe fn apply_asr_ready(hwnd: HWND) {
     state.asr_ready = true;
     state.asr_ready_ms = Some(GetTickCount64());
     update_pill_geometry(hwnd, state);
-    let _ = InvalidateRect(hwnd, None, false);
+    present_layered_overlay(hwnd);
 }
 
 unsafe fn primary_monitor_anchor() -> (i32, i32) {
@@ -476,13 +530,28 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
             if let Some(state) = overlay_state_mut(hwnd) {
                 let now = GetTickCount64();
+                if matches!(
+                    state.phase,
+                    UiPhase::RecordingPtt | UiPhase::RecordingHandsFree
+                ) {
+                    let seq = state.meter.update_seq();
+                    if seq == state.last_meter_seq {
+                        state.stale_meter_ticks = state.stale_meter_ticks.saturating_add(1);
+                        if state.stale_meter_ticks >= 3 {
+                            state.meter.decay_stale();
+                        }
+                    } else {
+                        state.last_meter_seq = seq;
+                        state.stale_meter_ticks = 0;
+                    }
+                }
                 if phase_uses_grow_animation(state.phase) || scale_animation_active(state, now) {
                     update_pill_geometry(hwnd, state);
                 }
                 if state.phase != UiPhase::Hidden {
                     let fp = overlay_paint_fp(state, now);
                     if state.last_paint_fp != Some(fp) {
-                        let _ = InvalidateRect(hwnd, None, false);
+                        present_layered_overlay(hwnd);
                     }
                 }
             }

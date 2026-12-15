@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -13,7 +13,21 @@ use crate::asr::engine::{AsrEngine, AsrError};
 use crate::asr::factory::create_engine;
 use crate::asr::moonshine::{configure_ort_runtime, is_likely_directml_inference_error};
 use crate::asr::provision::{ensure_model, DownloadProgress};
-use crate::config::AsrModelId;
+use crate::config::{AsrModelId, ModelTier};
+
+fn model_tag(model: AsrModelId) -> u8 {
+    match model {
+        AsrModelId::Moonshine(ModelTier::Tiny) => 1,
+        AsrModelId::Moonshine(ModelTier::Small) => 2,
+        AsrModelId::Moonshine(ModelTier::Medium) => 3,
+        #[cfg(feature = "parakeet")]
+        AsrModelId::Parakeet => 4,
+        #[cfg(feature = "cohere")]
+        AsrModelId::Cohere => 5,
+        #[cfg(feature = "canary")]
+        AsrModelId::Canary => 6,
+    }
+}
 
 enum WorkerCommand {
     EnsureReady {
@@ -70,6 +84,7 @@ impl Default for AsrWorkerConfig {
 pub struct AsrWorker {
     tx: Sender<WorkerCommand>,
     downloading: Arc<AtomicBool>,
+    loaded_tag: Arc<AtomicU8>,
     _handle: JoinHandle<()>,
 }
 
@@ -78,15 +93,18 @@ impl AsrWorker {
         let (tx, rx) = crossbeam_channel::unbounded();
         let downloading = Arc::new(AtomicBool::new(false));
         let downloading_flag = Arc::clone(&downloading);
+        let loaded_tag = Arc::new(AtomicU8::new(0));
+        let loaded_flag = Arc::clone(&loaded_tag);
 
         let handle = thread::Builder::new()
             .name("squeak-asr".into())
-            .spawn(move || worker_main(rx, downloading_flag, config))
+            .spawn(move || worker_main(rx, downloading_flag, loaded_flag, config))
             .expect("failed to spawn ASR worker thread");
 
         Self {
             tx,
             downloading,
+            loaded_tag,
             _handle: handle,
         }
     }
@@ -96,6 +114,14 @@ impl AsrWorker {
     }
 
     pub fn preload_in_background(&self, model: AsrModelId, notify: Option<Sender<AppEvent>>) {
+        // Fast path: when the requested model is already warm in memory, skip
+        // spawning a thread and signal readiness immediately.
+        if self.loaded_tag.load(Ordering::Acquire) == model_tag(model) {
+            if let Some(tx) = notify {
+                let _ = tx.send(AppEvent::AsrModelReady);
+            }
+            return;
+        }
         let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
         if self
             .tx
@@ -137,6 +163,7 @@ impl AsrWorker {
     }
 
     pub fn reload(&self, model: AsrModelId) -> Result<(), AsrError> {
+        self.loaded_tag.store(0, Ordering::Release);
         self.tx
             .send(WorkerCommand::Reload { model })
             .map_err(|_| AsrError::WorkerClosed)
@@ -148,6 +175,7 @@ impl AsrWorker {
         ort: AsrWorkerConfig,
         model: AsrModelId,
     ) -> Result<(), AsrError> {
+        self.loaded_tag.store(0, Ordering::Release);
         self.tx
             .send(WorkerCommand::ApplyOrtConfig { ort, model })
             .map_err(|_| AsrError::WorkerClosed)
@@ -169,7 +197,12 @@ struct WorkerState {
     loaded_on_directml: bool,
 }
 
-fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: AsrWorkerConfig) {
+fn worker_main(
+    rx: Receiver<WorkerCommand>,
+    downloading: Arc<AtomicBool>,
+    loaded_tag: Arc<AtomicU8>,
+    ort: AsrWorkerConfig,
+) {
     let mut state = WorkerState {
         loaded: None,
         engine: None,
@@ -184,6 +217,7 @@ fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: A
                 Ok(cmd) => cmd,
                 Err(RecvTimeoutError::Timeout) => {
                     unload_idle_engine(&mut state);
+                    loaded_tag.store(0, Ordering::Release);
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => break,
@@ -198,6 +232,9 @@ fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: A
         match cmd {
             WorkerCommand::EnsureReady { model, reply } => {
                 let result = ensure_ready(&mut state, model, &downloading);
+                if result.is_ok() {
+                    loaded_tag.store(model_tag(model), Ordering::Release);
+                }
                 let _ = reply.send(result);
             }
             WorkerCommand::Transcribe {
@@ -206,16 +243,26 @@ fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: A
                 reply,
             } => {
                 let result = transcribe_loaded(&mut state, model, &samples, &downloading);
+                let tag = match (state.loaded, state.engine.is_some()) {
+                    (Some(m), true) => model_tag(m),
+                    _ => 0,
+                };
+                loaded_tag.store(tag, Ordering::Release);
                 let _ = reply.send(result);
             }
-            WorkerCommand::Reload { model } => schedule_reload(&mut state, model, None),
+            WorkerCommand::Reload { model } => {
+                loaded_tag.store(0, Ordering::Release);
+                schedule_reload(&mut state, model, None);
+            }
             WorkerCommand::ApplyOrtConfig { ort, model } => {
+                loaded_tag.store(0, Ordering::Release);
                 schedule_reload(&mut state, model, Some(ort));
             }
             WorkerCommand::Shutdown => break,
         }
     }
 
+    loaded_tag.store(0, Ordering::Release);
     info!("ASR worker shutting down");
 }
 

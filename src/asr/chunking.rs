@@ -67,21 +67,42 @@ pub fn split_at_pauses(samples: &[f32]) -> Vec<&[f32]> {
 
 /// Centre of the lowest-energy [`PAUSE_WINDOW_SAMPLES`] window inside `from..to`
 /// (the latest one on ties, so chunks run as long as allowed).
+///
+/// Uses a sliding sum over [`PAUSE_STEP_SAMPLES`] blocks so each sample in
+/// `from..to` is visited once instead of `PAUSE_WINDOW_SAMPLES / PAUSE_STEP_SAMPLES` times.
 fn quietest_point(samples: &[f32], from: usize, to: usize) -> usize {
-    let mut best_split = to;
-    let mut best_energy = f32::MAX;
-    let mut start = from;
-    while start + PAUSE_WINDOW_SAMPLES <= to {
-        let energy: f32 = samples[start..start + PAUSE_WINDOW_SAMPLES]
-            .iter()
-            .map(|s| s * s)
-            .sum();
-        if energy <= best_energy {
-            best_energy = energy;
-            best_split = start + PAUSE_WINDOW_SAMPLES / 2;
-        }
-        start += PAUSE_STEP_SAMPLES;
+    const WINDOW_STEPS: usize = PAUSE_WINDOW_SAMPLES / PAUSE_STEP_SAMPLES;
+
+    if from + PAUSE_WINDOW_SAMPLES > to {
+        return to;
     }
+
+    let step_count = (to - from) / PAUSE_STEP_SAMPLES;
+    let mut step_energies = Vec::with_capacity(step_count);
+    for k in 0..step_count {
+        let s = from + k * PAUSE_STEP_SAMPLES;
+        let energy: f64 = samples[s..s + PAUSE_STEP_SAMPLES]
+            .iter()
+            .map(|&v| {
+                let x = v as f64;
+                x * x
+            })
+            .sum();
+        step_energies.push(energy);
+    }
+
+    let mut window_energy: f64 = step_energies[..WINDOW_STEPS].iter().sum();
+    let mut best_energy = window_energy;
+    let mut best_split = from + PAUSE_WINDOW_SAMPLES / 2;
+
+    for w in 1..=(step_count - WINDOW_STEPS) {
+        window_energy += step_energies[w + WINDOW_STEPS - 1] - step_energies[w - 1];
+        if window_energy <= best_energy {
+            best_energy = window_energy;
+            best_split = from + w * PAUSE_STEP_SAMPLES + PAUSE_WINDOW_SAMPLES / 2;
+        }
+    }
+
     best_split
 }
 
