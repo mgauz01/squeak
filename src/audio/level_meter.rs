@@ -1,31 +1,127 @@
+//! Live microphone levels for the recording pill.
+//!
+//! Bar heights are relative to the recording itself: how far the current level
+//! stands above the capture's own noise floor, measured against how loud the
+//! voice has recently been. Nothing here assumes an absolute loudness, so the
+//! bars stay lively on a faint microphone and when Windows' voice effects turn
+//! the signal down partway through a dictation.
+
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 const BAR_COUNT: usize = 5;
 pub const HISTORY_BAR_COUNT: usize = 10;
 /// Push a new scrolling bar sample every 30 ms at 16 kHz (480 samples).
 const HISTORY_HOP_SAMPLES: u32 = 480;
 
-/// Initial adaptive room-noise floor (un-normalized 16-bit/f32 laptop mic).
-const INIT_NOISE_FLOOR: f32 = 0.0025;
-/// Initial speech RMS reference — low enough that quiet laptop mics move the
-/// bars immediately, while louder mics smoothly auto-gain upward.
-const INIT_SPEECH_REF: f32 = 0.030;
-const MIN_SPEECH_REF: f32 = 0.022;
+/// Hops remembered for the noise-floor estimate (about 3.8 s).
+const FLOOR_WINDOW_HOPS: usize = 128;
+/// Until this many hops have been heard, the floor may not sit above
+/// [`PRIOR_FLOOR_DB`]: someone who starts talking the instant they press the
+/// keys must not have their first word mistaken for the room.
+const WARMUP_HOPS: usize = 16;
+const PRIOR_FLOOR_DB: f32 = -56.0;
+const SILENCE_DB: f32 = -90.0;
+/// A level must clear the noise floor by this much to lift a bar.
+const GATE_OVER_FLOOR_DB: f32 = 6.0;
+/// Below this nothing is shown, however quiet the floor (about RMS 0.0005).
+const MIN_GATE_DB: f32 = -66.0;
+/// Full bar height is never closer than this to the gate, so noise just over
+/// the gate draws a short bar, not a full one.
+const MIN_RANGE_DB: f32 = 8.0;
+/// Levels this far below the recent voice level rest as dots.
+const DISPLAY_RANGE_DB: f32 = 24.0;
+/// The voice reference climbs at most this much per hop: a key click cannot
+/// yank it up, a real word gets there within a few hops.
+const REFERENCE_RISE_DB: f32 = 3.0;
+/// ... and falls this much per hop (about 8 dB a second) to follow a fading voice.
+const REFERENCE_FALL_DB: f32 = 0.25;
 
 /// Live mic levels for the recording overlay (updated from the cpal callback).
 pub struct AudioLevelMeter {
     bars: [AtomicU32; BAR_COUNT],
-    /// Rolling 30 ms adaptive-gain RMS history (oldest -> newest) for waveform bars.
+    /// Rolling 30 ms level history (oldest -> newest) for the waveform bars.
     history: [AtomicU32; HISTORY_BAR_COUNT],
-    /// Accumulated squared-sample sum and sample count for the current hop.
-    hop_sq_sum: AtomicU32,
-    hop_samples: AtomicU32,
-    /// Adaptive noise floor & speech-reference trackers (f32 bits).
-    noise_floor: AtomicU32,
-    speech_ref: AtomicU32,
+    /// Written only by the audio callback (and `reset`); the UI never locks it.
+    tracker: Mutex<Tracker>,
     /// Monotonic counter incremented on every audio callback so the UI can detect stalls.
     update_seq: AtomicU64,
+}
+
+/// Noise-floor and voice-level estimates of the current recording.
+struct Tracker {
+    hop_sq_sum: f32,
+    hop_samples: u32,
+    /// Ring of the most recent hop levels in dBFS.
+    recent_db: [f32; FLOOR_WINDOW_HOPS],
+    recent_len: usize,
+    recent_next: usize,
+    floor_db: f32,
+    reference_db: f32,
+}
+
+impl Tracker {
+    fn new() -> Self {
+        let mut tracker = Self {
+            hop_sq_sum: 0.0,
+            hop_samples: 0,
+            recent_db: [SILENCE_DB; FLOOR_WINDOW_HOPS],
+            recent_len: 0,
+            recent_next: 0,
+            floor_db: PRIOR_FLOOR_DB,
+            reference_db: SILENCE_DB,
+        };
+        tracker.reference_db = tracker.min_reference_db();
+        tracker
+    }
+
+    fn gate_db(&self) -> f32 {
+        (self.floor_db + GATE_OVER_FLOOR_DB).max(MIN_GATE_DB)
+    }
+
+    fn min_reference_db(&self) -> f32 {
+        self.gate_db() + MIN_RANGE_DB
+    }
+
+    /// Bar height `0..=1` for a level, on a dB scale from the gate (or the
+    /// bottom of the display range) up to the recent voice level.
+    fn level(&self, rms: f32) -> f32 {
+        let top = self.reference_db;
+        let bottom = self.gate_db().max(top - DISPLAY_RANGE_DB);
+        ((to_db(rms) - bottom) / (top - bottom)).clamp(0.0, 1.0)
+    }
+
+    /// Fold one finished hop into the floor and voice estimates.
+    fn push_hop(&mut self, rms: f32) {
+        let db = to_db(rms);
+        self.recent_db[self.recent_next] = db;
+        self.recent_next = (self.recent_next + 1) % FLOOR_WINDOW_HOPS;
+        self.recent_len = (self.recent_len + 1).min(FLOOR_WINDOW_HOPS);
+
+        // Noise floor: the level the quietest tenth of recent hops stays under.
+        // The gaps between words keep it at the room's level even when the
+        // talking never stops, and stray silent buffers cannot drag it down.
+        let mut sorted = self.recent_db;
+        let heard = &mut sorted[..self.recent_len];
+        heard.sort_unstable_by(f32::total_cmp);
+        let observed = heard[heard.len() / 10];
+        self.floor_db = if self.recent_len < WARMUP_HOPS {
+            observed.min(PRIOR_FLOOR_DB)
+        } else {
+            observed
+        };
+
+        self.reference_db = if db > self.reference_db {
+            db.min(self.reference_db + REFERENCE_RISE_DB)
+        } else {
+            self.reference_db - REFERENCE_FALL_DB
+        }
+        .max(self.min_reference_db());
+    }
+}
+
+fn to_db(rms: f32) -> f32 {
+    (20.0 * rms.max(1e-9).log10()).max(SILENCE_DB)
 }
 
 impl AudioLevelMeter {
@@ -33,10 +129,7 @@ impl AudioLevelMeter {
         Arc::new(Self {
             bars: std::array::from_fn(|_| AtomicU32::new(0)),
             history: std::array::from_fn(|_| AtomicU32::new(0)),
-            hop_sq_sum: AtomicU32::new(0),
-            hop_samples: AtomicU32::new(0),
-            noise_floor: AtomicU32::new(INIT_NOISE_FLOOR.to_bits()),
-            speech_ref: AtomicU32::new(INIT_SPEECH_REF.to_bits()),
+            tracker: Mutex::new(Tracker::new()),
             update_seq: AtomicU64::new(0),
         })
     }
@@ -48,10 +141,7 @@ impl AudioLevelMeter {
         for slot in &self.history {
             slot.store(0, Ordering::Relaxed);
         }
-        self.hop_sq_sum.store(0, Ordering::Relaxed);
-        self.hop_samples.store(0, Ordering::Relaxed);
-        store_f32(&self.noise_floor, INIT_NOISE_FLOOR);
-        store_f32(&self.speech_ref, INIT_SPEECH_REF);
+        *self.tracker() = Tracker::new();
         self.update_seq.store(0, Ordering::Relaxed);
     }
 
@@ -75,10 +165,6 @@ impl AudioLevelMeter {
     }
 
     /// Update live mic levels from the latest 16 kHz mono input chunk.
-    ///
-    /// Uses an adaptive noise floor + slow-attack automatic gain reference so
-    /// quiet built-in laptop mics produce bold, responsive bars while loud mics
-    /// keep dynamic contrast instead of pinning flat at 1.0.
     pub fn update_from_chunk(&self, samples: &[f32]) {
         if samples.is_empty() {
             self.decay_all();
@@ -86,6 +172,7 @@ impl AudioLevelMeter {
         }
 
         self.update_seq.fetch_add(1, Ordering::Relaxed);
+        let mut tracker = self.tracker();
 
         let seg_len = (samples.len() / BAR_COUNT).max(1);
         let mut total_sq = 0.0_f32;
@@ -106,58 +193,29 @@ impl AudioLevelMeter {
             let sq_sum: f32 = slice.iter().map(|&s| s * s).sum();
             total_sq += sq_sum;
             let rms = (sq_sum / slice.len() as f32).sqrt();
-            let scaled = self.normalize_rms(rms, false);
             let prev = load_f32(bar);
-            let next = smooth_level(prev, scaled);
-            store_f32(bar, next);
+            store_f32(bar, smooth_level(prev, tracker.level(rms)));
         }
 
         // Accumulate into 30 ms hops so the 10-bar waveform scrolls at a steady
         // rate regardless of the WASAPI callback chunk size.
-        let acc_sq = load_f32(&self.hop_sq_sum) + total_sq;
-        let acc_n = self.hop_samples.load(Ordering::Relaxed) + samples.len() as u32;
-        if acc_n >= HISTORY_HOP_SAMPLES {
-            let rms = (acc_sq / acc_n as f32).sqrt();
-            let level = self.normalize_rms(rms, true);
+        tracker.hop_sq_sum += total_sq;
+        tracker.hop_samples += samples.len() as u32;
+        if tracker.hop_samples >= HISTORY_HOP_SAMPLES {
+            let rms = (tracker.hop_sq_sum / tracker.hop_samples as f32).sqrt();
+            tracker.hop_sq_sum = 0.0;
+            tracker.hop_samples = 0;
+            tracker.push_hop(rms);
+            let level = tracker.level(rms);
+            drop(tracker);
             self.push_history(level);
-            store_f32(&self.hop_sq_sum, 0.0);
-            self.hop_samples.store(0, Ordering::Relaxed);
-        } else {
-            store_f32(&self.hop_sq_sum, acc_sq);
-            self.hop_samples.store(acc_n, Ordering::Relaxed);
         }
     }
 
-    /// Map raw chunk RMS into a responsive 0..1 bar height using adaptive gain.
-    fn normalize_rms(&self, rms: f32, update_trackers: bool) -> f32 {
-        let rms = rms.max(0.0);
-        let mut noise = load_f32(&self.noise_floor);
-        let mut speech = load_f32(&self.speech_ref);
-
-        if update_trackers {
-            // Track room noise down quickly; only drift up very slowly when near floor.
-            if rms < noise {
-                noise += (rms - noise) * 0.25;
-            } else if rms < noise * 2.2 {
-                noise += (rms - noise) * 0.008;
-            }
-            noise = noise.clamp(0.0004, 0.015);
-            store_f32(&self.noise_floor, noise);
-
-            // Slow-ish attack prevents a single key-click from desensitizing speech;
-            // ~2 s decay keeps quiet passages lively even after a loud burst.
-            if rms > speech {
-                speech += (rms - speech) * 0.16;
-            } else {
-                speech = (speech * 0.985).max(MIN_SPEECH_REF);
-            }
-            store_f32(&self.speech_ref, speech);
-        }
-
-        let floor = noise * 1.6 + 0.0015;
-        let span = (speech - floor).max(0.015);
-        let norm = ((rms - floor) / span).clamp(0.0, 1.0);
-        norm.powf(0.65)
+    fn tracker(&self) -> MutexGuard<'_, Tracker> {
+        self.tracker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn push_history(&self, level: f32) {
@@ -256,5 +314,136 @@ mod tests {
             max - min > 0.35,
             "expected live syllable contrast in history, got {hist:?}"
         );
+    }
+
+    const HOP: usize = 480;
+    const ROOM: f32 = 0.0006;
+
+    /// Feed one 30 ms hop of the given level and return the newest history bar.
+    fn hop(meter: &AudioLevelMeter, rms: f32) -> f32 {
+        // 10 ms callbacks, as WASAPI delivers them.
+        for _ in 0..3 {
+            meter.update_from_chunk(&[rms; HOP / 3]);
+        }
+        meter.history_levels()[HISTORY_BAR_COUNT - 1]
+    }
+
+    /// Speech-like rhythm: six voiced hops, then a two-hop gap between words.
+    fn talk(meter: &AudioLevelMeter, hops: usize, mut voice: impl FnMut(usize) -> f32) -> Vec<f32> {
+        (0..hops)
+            .map(|i| {
+                let rms = if i % 8 < 6 { voice(i) } else { ROOM };
+                hop(meter, rms)
+            })
+            .collect()
+    }
+
+    fn peak(levels: &[f32]) -> f32 {
+        levels.iter().copied().fold(0.0, f32::max)
+    }
+
+    fn trough(levels: &[f32]) -> f32 {
+        levels.iter().copied().fold(f32::MAX, f32::min)
+    }
+
+    #[test]
+    fn fading_voice_keeps_moving_the_bars() {
+        // The microphone signal drops 20 dB over twelve seconds of talking
+        // (Windows voice effects do this); the bars must stay just as lively.
+        let meter = AudioLevelMeter::new();
+        let total = 400;
+        let levels = talk(&meter, total, |i| {
+            0.03 * 10f32.powf(-(i as f32 / total as f32))
+        });
+        for (second, window) in levels.chunks(33).enumerate().skip(1) {
+            assert!(
+                peak(window) > 0.6,
+                "bars went flat in second {second}: peak {}",
+                peak(window)
+            );
+            assert!(trough(window) < 0.05, "gaps must fall back to dots");
+        }
+    }
+
+    #[test]
+    fn long_quiet_dictation_stays_as_lively_as_it_started() {
+        // Half a minute of faint speech (hop RMS 0.004..0.009 over room noise
+        // at 0.002) without a real pause must not teach the meter that speech
+        // is background noise.
+        let meter = AudioLevelMeter::new();
+        let mut levels = Vec::new();
+        for i in 0..1000 {
+            let rms = match i % 8 {
+                7 => 0.002,
+                n => 0.004 + 0.001 * n as f32,
+            };
+            levels.push(hop(&meter, rms));
+        }
+        let early = peak(&levels[33..100]);
+        let late = peak(&levels[900..]);
+        assert!(
+            early > 0.6,
+            "faint speech should move the bars, got {early}"
+        );
+        assert!(
+            late > 0.6,
+            "bars lost sensitivity over time: early {early}, late {late}"
+        );
+    }
+
+    #[test]
+    fn steady_room_noise_rests_as_dots() {
+        let meter = AudioLevelMeter::new();
+        let mut state = 0x9E37_79B9_u32;
+        let mut levels = Vec::new();
+        for _ in 0..300 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let jitter = 0.8 + 0.4 * (state as f32 / u32::MAX as f32);
+            levels.push(hop(&meter, 0.006 * jitter));
+        }
+        // Allow the first second for the meter to learn the room.
+        assert!(
+            peak(&levels[33..]) < 0.05,
+            "fan noise must not draw bars, got {}",
+            peak(&levels[33..])
+        );
+    }
+
+    #[test]
+    fn loud_click_does_not_deafen_the_meter() {
+        let meter = AudioLevelMeter::new();
+        // Two hops of key-press thump, 30 dB above the speech that follows.
+        hop(&meter, 0.3);
+        hop(&meter, 0.3);
+        let levels = talk(&meter, 66, |_| 0.01);
+        assert!(
+            peak(&levels[..33]) > 0.6,
+            "speech right after a click must show, got {}",
+            peak(&levels[..33])
+        );
+    }
+
+    #[test]
+    fn voice_after_a_long_pause_still_registers() {
+        let meter = AudioLevelMeter::new();
+        talk(&meter, 100, |_| 0.02);
+        for _ in 0..200 {
+            assert!(hop(&meter, ROOM) < 0.05, "a pause must rest as dots");
+        }
+        let levels = talk(&meter, 33, |_| 0.02);
+        assert!(peak(&levels) > 0.6);
+    }
+
+    #[test]
+    fn silence_then_first_word_shows_immediately() {
+        let meter = AudioLevelMeter::new();
+        // WASAPI often starts a stream with a few buffers of digital silence.
+        for _ in 0..5 {
+            hop(&meter, 0.0);
+        }
+        let levels = talk(&meter, 16, |_| 0.008);
+        assert!(peak(&levels) > 0.6, "got {}", peak(&levels));
     }
 }

@@ -69,10 +69,31 @@ Build from source ([Rust](https://rustup.rs/) on Windows): clone, `cargo run --r
 
 ---
 
+## Tests
+
+```powershell
+.\scripts\test.ps1              # format, Clippy, unit + integration tests (about a minute)
+.\scripts\test.ps1 -RealModel   # also runs the real speech model end to end
+```
+
+Or `cargo test` on its own. Squeak can stay open while tests run.
+
+| Suite | Covers |
+| --- | --- |
+| Unit tests (`src/**`) | Speech detection and trimming, pill level meter, long-audio chunking, gestures, state machine, cleanup rules |
+| [`tests/dictation_pipeline.rs`](tests/dictation_pipeline.rs) | Capture → speech detection → chunked transcription → cleanup, with a stand-in model: faint, short, and two-minute dictations; silence; model failures |
+| [`tests/dictation_flow.rs`](tests/dictation_flow.rs) | Win+Ctrl gestures → app states → pasted text, for push-to-talk and hands-free, including recovery after a failed dictation |
+| [`tests/pill_meter.rs`](tests/pill_meter.rs) | Microphone level → bar heights in the pill, across a minute of fading signal |
+| [`tests/real_model.rs`](tests/real_model.rs) | The real speech model on a faint 80-second recording (opt-in: needs the model on disk) |
+
+A dictation that fails in real use is explained in `%APPDATA%\Squeak\squeak.log`, including the loudness of each second of the recording. Set `SQUEAK_DEBUG_WAV=1` to also keep the last capture at `%APPDATA%\Squeak\debug\last.wav`.
+
+---
+
 ## CI
 
 - **[`ci.yml`](.github/workflows/ci.yml)** — runs on every push to `main` and every pull request targeting `main`:
-  - **validate-linux** — `cargo fmt`, Clippy, unit tests
+  - **validate-linux** — `cargo fmt`, Clippy, unit and integration tests
   - **validate-windows** — release compile check, ASR smoke/bench on a committed fixture
   - **build-msi** — builds the MSI only after both validation jobs pass
 - **[`msi.yml`](.github/workflows/msi.yml)** — runs on version tags (`v*`) or manual dispatch: same validation + MSI build, then uploads the MSI to the GitHub release.

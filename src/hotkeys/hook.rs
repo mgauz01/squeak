@@ -20,8 +20,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KEYDOWN, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
-use crate::app::{AppEvent, RecordingMode, UserAction};
-use crate::hotkeys::gestures::{GestureFsm, GestureOutput, Key};
+use crate::app::{AppEvent, UserAction};
+use crate::hotkeys::gestures::{gesture_to_event, GestureFsm, GestureOutput, Key};
 
 const PASTE_LAST_ID: i32 = 1;
 const HOTKEY_VK_Z: u32 = 0x5A;
@@ -110,22 +110,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 fn emit_gesture(output: GestureOutput) {
     if let Some(event) = gesture_to_event(output) {
         send_event(event);
-    }
-}
-
-fn gesture_to_event(output: GestureOutput) -> Option<AppEvent> {
-    match output {
-        GestureOutput::None => None,
-        GestureOutput::ArmMicrophone => Some(AppEvent::ArmRecording),
-        GestureOutput::DisarmMicrophone => Some(AppEvent::DisarmRecording),
-        GestureOutput::StartPushToTalk => Some(AppEvent::StartRecording {
-            mode: RecordingMode::PushToTalk,
-        }),
-        GestureOutput::StopPushToTalk => Some(AppEvent::StopRecording),
-        GestureOutput::StartHandsFree => Some(AppEvent::StartRecording {
-            mode: RecordingMode::HandsFree,
-        }),
-        GestureOutput::StopHandsFree => Some(AppEvent::StopRecording),
     }
 }
 
