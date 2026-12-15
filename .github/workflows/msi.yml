@@ -79,6 +79,9 @@ jobs:
   build-msi:
     needs: [validate-linux, validate-windows]
     runs-on: windows-latest
+    # Creating the GitHub release needs write access; the default token is read-only.
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
