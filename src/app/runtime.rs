@@ -11,7 +11,9 @@ use tracing::{info, warn};
 use crate::app::single_instance::SingleInstance;
 use crate::app::state::{is_update_blocked_state, AppState, StateMachine, TransitionError};
 use crate::app::{AppEvent, UserAction};
-use crate::asr::{ort_accelerator_summary, AsrError, AsrWorker, AsrWorkerConfig};
+use crate::asr::{
+    model_dir, model_is_complete, ort_accelerator_summary, AsrError, AsrWorker, AsrWorkerConfig,
+};
 use crate::audio::{
     log_audio_stats, maybe_write_debug_wav, peak_normalize, trim_leading_silence,
     trim_trailing_silence, AudioCapture, AudioError, AudioLevelMeter, TARGET_SAMPLE_RATE,
@@ -93,13 +95,24 @@ impl AppRuntime {
     }
 
     pub fn run(mut self) -> Result<(), Box<dyn std::error::Error>> {
-        eprintln!("Loading speech model in background (first launch may take a minute)...");
         self.warm_audio_capture();
-        self.asr
-            .preload_in_background(self.config.asr_model(), Some(self.event_tx.clone()));
-        if self.config.grammar_enabled() {
-            self.grammar
-                .preload_in_background(self.config.grammar_model());
+        let startup_model = self.config.asr_model();
+        // A model that still has to be downloaded is fetched now, so the first
+        // dictation is not rejected with "model is still downloading".
+        let needs_download = !model_is_complete(startup_model, &model_dir(startup_model));
+        if self.config.preload_on_startup || needs_download {
+            eprintln!("Loading speech model in background (first launch may take a minute)...");
+            self.asr
+                .preload_in_background(startup_model, Some(self.event_tx.clone()));
+            if self.config.grammar_enabled() {
+                self.grammar
+                    .preload_in_background(self.config.grammar_model());
+            }
+        } else {
+            // `arm_recording` loads the model when the dictation hotkey is first pressed.
+            eprintln!(
+                "Speech model loads on first dictation (preload_on_startup = true in config.toml loads it at startup)."
+            );
         }
 
         eprintln!("Hold Win+Ctrl to dictate. Shift+Alt+Z pastes last transcript. Purple pill in the taskbar = Squeak running.");

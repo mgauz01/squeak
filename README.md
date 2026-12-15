@@ -38,6 +38,8 @@ Local voice dictation for Windows. Speech stays on your PC.
 
 On first dictation, speech models download once to `%LOCALAPPDATA%\Squeak\models\` (not included in the installer). Settings live in `%APPDATA%\Squeak\config.toml`.
 
+The speech model loads into memory the first time you press the dictation hotkey and automatically unloads after 10 minutes idle (`idle_unload_secs = 600` in `config.toml`; set `0` to keep it loaded). Set `preload_on_startup = true` to load it at startup instead.
+
 **Updates (MSI installs):** Tray → **Check for updates…** looks for a newer release on GitHub, asks for confirmation, then downloads the MSI and restarts Squeak.
 
 <details>

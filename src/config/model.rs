@@ -219,10 +219,22 @@ pub struct Config {
     /// Use XNNPACK CPU kernels when built with the `xnnpack` feature.
     #[serde(default = "default_xnnpack")]
     pub xnnpack: bool,
+    /// Load the speech model at startup instead of on the first dictation hotkey.
+    /// Off by default: the loaded model holds several hundred MB while idle.
+    #[serde(default)]
+    pub preload_on_startup: bool,
+    /// Unload the speech model from RAM after this many idle seconds (`0` = never unload).
+    /// Defaults to 600s (10 minutes) so RAM is reclaimed between dictation sessions.
+    #[serde(default = "default_idle_unload_secs")]
+    pub idle_unload_secs: u64,
 }
 
 fn default_xnnpack() -> bool {
     false
+}
+
+fn default_idle_unload_secs() -> u64 {
+    600
 }
 
 impl<'de> Deserialize<'de> for Config {
@@ -245,6 +257,10 @@ impl<'de> Deserialize<'de> for Config {
             asr_threads: usize,
             #[serde(default = "default_xnnpack")]
             xnnpack: bool,
+            #[serde(default)]
+            preload_on_startup: bool,
+            #[serde(default = "default_idle_unload_secs")]
+            idle_unload_secs: u64,
         }
 
         let raw = Raw::deserialize(deserializer)?;
@@ -262,6 +278,8 @@ impl<'de> Deserialize<'de> for Config {
             directml: raw.directml,
             asr_threads: raw.asr_threads,
             xnnpack: raw.xnnpack,
+            preload_on_startup: raw.preload_on_startup,
+            idle_unload_secs: raw.idle_unload_secs,
         })
     }
 }
@@ -280,6 +298,8 @@ impl Default for Config {
             directml: false,
             asr_threads: 0,
             xnnpack: default_xnnpack(),
+            preload_on_startup: false,
+            idle_unload_secs: default_idle_unload_secs(),
         }
     }
 }
@@ -365,6 +385,26 @@ mod tests {
         assert!(!cfg.directml);
         assert_eq!(cfg.asr_threads, 0);
         assert!(!cfg.xnnpack);
+        assert!(!cfg.preload_on_startup);
+        assert_eq!(cfg.idle_unload_secs, 600);
+    }
+
+    #[test]
+    fn preload_on_startup_defaults_off_and_parses() {
+        let missing: Config = toml::from_str("autostart = true\n").unwrap();
+        assert!(!missing.preload_on_startup);
+        let enabled: Config = toml::from_str("preload_on_startup = true\n").unwrap();
+        assert!(enabled.preload_on_startup);
+    }
+
+    #[test]
+    fn idle_unload_secs_defaults_and_parses() {
+        let missing: Config = toml::from_str("autostart = true\n").unwrap();
+        assert_eq!(missing.idle_unload_secs, 600);
+        let disabled: Config = toml::from_str("idle_unload_secs = 0\n").unwrap();
+        assert_eq!(disabled.idle_unload_secs, 0);
+        let custom: Config = toml::from_str("idle_unload_secs = 120\n").unwrap();
+        assert_eq!(custom.idle_unload_secs, 120);
     }
 
     #[test]
