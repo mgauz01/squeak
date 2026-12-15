@@ -1,5 +1,6 @@
 //! Automatic speech recognition — swappable local backends via ONNX.
 
+pub mod chunking;
 pub mod engine;
 
 #[cfg(all(windows, feature = "canary"))]

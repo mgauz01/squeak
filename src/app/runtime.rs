@@ -231,6 +231,9 @@ impl AppRuntime {
                 info!("Recording ({next:?})");
             }
             (AppState::RecordingPtt | AppState::RecordingHandsFree, AppState::Processing) => {
+                // The hotkey was released: without this the pill stays "armed" after
+                // the dictation is delivered.
+                self.mic_armed = false;
                 self.process_recording()?;
             }
             (AppState::RecordingPtt | AppState::RecordingHandsFree, AppState::Idle) => {
@@ -238,6 +241,8 @@ impl AppRuntime {
                     let _ = audio.stop();
                 }
                 self.injection_target = None;
+                self.mic_armed = false;
+                self.sync_ui();
                 info!("Recording cancelled");
             }
             _ => {}
@@ -450,8 +455,6 @@ impl AppRuntime {
     }
 
     fn arm_recording(&mut self) -> Result<(), RuntimeError> {
-        self.mic_armed = true;
-
         if self.injection_target.is_none() {
             self.injection_target = FocusTarget::capture();
         }
@@ -461,6 +464,9 @@ impl AppRuntime {
             .ok_or(RuntimeError::Message("microphone not available".into()))?
             .start()
             .map_err(RuntimeError::Audio)?;
+        // Only once the microphone is actually running — a failed start must not
+        // leave the "armed" pill on screen.
+        self.mic_armed = true;
         self.asr
             .preload_in_background(self.config.asr_model(), Some(self.event_tx.clone()));
         self.sync_ui();
@@ -506,12 +512,17 @@ impl AppRuntime {
         let pipeline_start = Instant::now();
         let model = self.config.asr_model();
 
-        let mut samples = self
-            .audio
-            .as_mut()
-            .ok_or(RuntimeError::Message("microphone not available".into()))?
-            .stop()
-            .map_err(RuntimeError::Audio)?;
+        // Every failure below must go through `fail_processing`: returning early
+        // with `?` leaves the app in `Processing`, where it ignores all further
+        // dictation until it is restarted.
+        let stopped = match self.audio.as_mut() {
+            Some(audio) => audio.stop().map_err(|e| e.to_string()),
+            None => Err("microphone not available".to_string()),
+        };
+        let mut samples = match stopped {
+            Ok(samples) => samples,
+            Err(message) => return self.fail_processing(&message),
+        };
         let capture_ms = pipeline_start.elapsed().as_millis();
 
         let prep_start = Instant::now();
@@ -559,13 +570,19 @@ impl AppRuntime {
         let trimmed_audio_ms = (samples.len() as u64 * 1000) / TARGET_SAMPLE_RATE as u64;
 
         let asr_start = Instant::now();
-        let raw = self.asr.transcribe(model, samples).map_err(|e| match e {
-            AsrError::EmptyAudio => RuntimeError::Message("empty audio".into()),
-            AsrError::AudioTooShort { samples, min } => RuntimeError::Message(format!(
-                "recording too short ({samples} samples; hold Win+Ctrl longer and speak before release — need at least {min})"
-            )),
-            other => RuntimeError::Message(other.to_string()),
-        })?;
+        let raw = match self.asr.transcribe(model, samples) {
+            Ok(raw) => raw,
+            Err(err) => {
+                let message = match err {
+                    AsrError::EmptyAudio => "empty audio".to_string(),
+                    AsrError::AudioTooShort { samples, min } => format!(
+                        "recording too short ({samples} samples; hold Win+Ctrl longer and speak before release — need at least {min})"
+                    ),
+                    other => other.to_string(),
+                };
+                return self.fail_processing(&message);
+            }
+        };
         let asr_ms = asr_start.elapsed().as_millis();
 
         if raw.trim().is_empty() {

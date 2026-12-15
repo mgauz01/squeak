@@ -6,6 +6,7 @@ use crossbeam_channel::{Receiver, Sender};
 use tracing::{info, warn};
 
 use crate::app::AppEvent;
+use crate::asr::chunking::transcribe_chunked;
 use crate::asr::engine::recommended_thread_count;
 use crate::asr::engine::{AsrEngine, AsrError};
 use crate::asr::factory::create_engine;
@@ -303,7 +304,7 @@ fn transcribe_loaded(
     }
 
     let engine = state.engine.as_mut().ok_or(AsrError::NotLoaded)?;
-    match engine.transcribe(samples) {
+    match transcribe_chunked(engine.as_mut(), samples) {
         Ok(text) => Ok(text),
         Err(err) if state.loaded_on_directml && is_transient_directml_error(&err) => {
             warn!("DirectML transcription failed ({err}); reloading model on CPU");
@@ -333,11 +334,8 @@ fn retry_transcribe_on_cpu(
     let dir = crate::asr::provision::model_dir(model);
     load_engine(state, model, &dir)?;
     eprintln!("Speech model reloaded on CPU after DirectML failure.");
-    state
-        .engine
-        .as_mut()
-        .ok_or(AsrError::NotLoaded)?
-        .transcribe(samples)
+    let engine = state.engine.as_mut().ok_or(AsrError::NotLoaded)?;
+    transcribe_chunked(engine.as_mut(), samples)
 }
 
 #[cfg(test)]
