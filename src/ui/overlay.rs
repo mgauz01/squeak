@@ -10,7 +10,7 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, CreateSolidBrush,
-    DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, MonitorFromPoint,
+    DeleteDC, DeleteObject, EndPaint, FillRect, GdiFlush, GetDC, GetMonitorInfoW, MonitorFromPoint,
     ReleaseDC, SelectClipRgn, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HRGN, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
@@ -52,7 +52,7 @@ const PILL_INSET: i32 = 5;
 /// Gap above the taskbar within the monitor work area (Wispr Flow–style bottom dock).
 const OVERLAY_BOTTOM_MARGIN: i32 = 16;
 const ANIM_TIMER_ID: usize = 1;
-const ANIM_MS: u32 = 50;
+const ANIM_MS: u32 = 33;
 const PLASMA_STRIPS: i32 = 24;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -145,11 +145,14 @@ fn meter_bar_heights(state: &OverlayWindowState, now_ms: u64) -> [i32; VOLUME_BA
     match state.phase {
         UiPhase::RecordingPtt | UiPhase::RecordingHandsFree => {
             let history = state.meter.history_levels();
-            if history.iter().any(|&v| v > 0.0) {
-                volume_bar_heights_from_levels(history, now_ms, dot, max_height)
+            let live_max = state.meter.bar_levels().into_iter().fold(0.0, f32::max);
+            // If history hasn't accumulated its first 30 ms hop yet, show live bars immediately.
+            if history.iter().any(|&v| v > 0.001) {
+                let mut combined = history;
+                combined[VOLUME_BAR_COUNT - 1] = combined[VOLUME_BAR_COUNT - 1].max(live_max);
+                volume_bar_heights_from_levels(combined, now_ms, dot, max_height)
             } else {
-                let level = state.meter.bar_levels().into_iter().fold(0.0, f32::max);
-                volume_bar_heights(level, now_ms, dot, max_height)
+                volume_bar_heights(live_max, now_ms, dot, max_height)
             }
         }
         UiPhase::Processing => processing_bar_heights(now_ms, dot, max_height),
@@ -389,7 +392,7 @@ unsafe fn update_pill_geometry(hwnd: HWND, state: &mut OverlayWindowState) {
             height,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
-        present_layered_overlay(hwnd);
+        present_layered_overlay(hwnd, state);
     }
 }
 
@@ -435,7 +438,7 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
             state.stale_meter_ticks = 0;
             let _ = ShowWindow(hwnd, SW_SHOW);
             update_pill_geometry(hwnd, state);
-            present_layered_overlay(hwnd);
+            present_layered_overlay(hwnd, state);
         }
     }
 }
@@ -450,7 +453,7 @@ unsafe fn apply_asr_ready(hwnd: HWND) {
     state.asr_ready = true;
     state.asr_ready_ms = Some(GetTickCount64());
     update_pill_geometry(hwnd, state);
-    present_layered_overlay(hwnd);
+    present_layered_overlay(hwnd, state);
 }
 
 unsafe fn primary_monitor_anchor() -> (i32, i32) {
@@ -523,7 +526,9 @@ unsafe extern "system" fn overlay_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
-            present_layered_overlay(hwnd);
+            if let Some(state) = overlay_state_mut(hwnd) {
+                present_layered_overlay(hwnd, state);
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
@@ -551,7 +556,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if state.phase != UiPhase::Hidden {
                     let fp = overlay_paint_fp(state, now);
                     if state.last_paint_fp != Some(fp) {
-                        present_layered_overlay(hwnd);
+                        present_layered_overlay(hwnd, state);
                     }
                 }
             }
@@ -585,22 +590,18 @@ impl Drop for LayeredBitmap {
     }
 }
 
-unsafe fn present_layered_overlay(hwnd: HWND) {
-    let (width, height) = match overlay_state_mut(hwnd) {
-        Some(state) if state.phase != UiPhase::Hidden => {
-            (state.current_width, state.current_height)
-        }
-        _ => return,
-    };
+unsafe fn present_layered_overlay(hwnd: HWND, state: &mut OverlayWindowState) {
+    if state.phase == UiPhase::Hidden {
+        return;
+    }
+    let (width, height) = (state.current_width, state.current_height);
     if width <= 0 || height <= 0 {
         return;
     }
 
-    let state = overlay_state_mut(hwnd).unwrap();
-
     // Reuse or create the layered bitmap (DIB section + DC) to avoid per-frame allocation.
     let need_new_layer = state.cached_layer.is_none() || state.cached_layer_size != (width, height);
-    let layer = if need_new_layer {
+    if need_new_layer {
         // Clean up old layer
         state.cached_layer = None;
 
@@ -649,24 +650,27 @@ unsafe fn present_layered_overlay(hwnd: HWND) {
         };
         state.cached_layer = Some(layer);
         state.cached_layer_size = (width, height);
-        state.cached_layer.as_mut().unwrap()
-    } else {
-        state.cached_layer.as_mut().unwrap()
-    };
-
-    if !layer.bits.is_null() {
-        std::ptr::write_bytes(layer.bits.cast::<u8>(), 0, layer.byte_len);
     }
 
-    paint_overlay(hwnd, layer.mem_dc, width, height);
+    let (mem_dc, bits, byte_len) = {
+        let layer = state.cached_layer.as_ref().unwrap();
+        (layer.mem_dc, layer.bits, layer.byte_len)
+    };
+
+    if !bits.is_null() {
+        std::ptr::write_bytes(bits.cast::<u8>(), 0, byte_len);
+    }
+
+    paint_overlay(state, mem_dc, width, height);
+    let _ = GdiFlush();
 
     if state.cached_coverage.is_none() || state.cached_coverage_size != (width, height) {
         state.cached_coverage = Some(pill_coverage_mask(width, height));
         state.cached_coverage_size = (width, height);
     }
 
-    if !layer.bits.is_null() {
-        let pixels = std::slice::from_raw_parts_mut(layer.bits.cast::<u8>(), layer.byte_len);
+    if !bits.is_null() {
+        let pixels = std::slice::from_raw_parts_mut(bits.cast::<u8>(), byte_len);
         apply_coverage_mask(
             pixels,
             state.cached_coverage.as_ref().unwrap(),
@@ -691,7 +695,7 @@ unsafe fn present_layered_overlay(hwnd: HWND) {
             cx: width,
             cy: height,
         }),
-        layer.mem_dc,
+        mem_dc,
         Some(&POINT { x: 0, y: 0 }),
         COLORREF(0),
         Some(&LAYERED_BLEND),
@@ -720,16 +724,13 @@ fn inner_pill_geometry(width: i32, height: i32) -> (RECT, i32) {
 }
 
 unsafe fn paint_overlay(
-    hwnd: HWND,
+    state: &mut OverlayWindowState,
     hdc: windows::Win32::Graphics::Gdi::HDC,
     width: i32,
     height: i32,
 ) {
     use windows::Win32::Foundation::RECT;
 
-    let Some(state) = overlay_state_mut(hwnd) else {
-        return;
-    };
     if state.phase == UiPhase::Hidden {
         return;
     }
