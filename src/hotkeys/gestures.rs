@@ -65,23 +65,47 @@ impl GestureFsm {
 
     pub fn on_tick(&mut self, now_ms: u64) -> GestureOutput {
         if let Phase::AwaitingSecondTap {
-            first_release_ms, ..
+            first_release_ms,
+            toggling_off_hands_free,
         } = self.phase
         {
             if now_ms.saturating_sub(first_release_ms) > self.double_tap_window_ms {
-                self.phase = Phase::Idle;
+                self.phase = Self::resting_phase(toggling_off_hands_free);
             }
             return GestureOutput::None;
         }
 
-        if let Phase::ComboHeld { since_ms, .. } = self.phase {
+        if let Phase::ComboHeld {
+            since_ms,
+            toggling_off_hands_free,
+            ..
+        } = self.phase
+        {
             if self.combo_active() && now_ms.saturating_sub(since_ms) >= self.ptt_min_hold_ms {
+                if toggling_off_hands_free {
+                    // A hold is not a stop gesture: starting push-to-talk here would
+                    // cancel the hands-free recording and throw its audio away.
+                    self.phase = Phase::HandsFree;
+                    return GestureOutput::None;
+                }
                 self.phase = Phase::PushToTalk;
                 return GestureOutput::StartPushToTalk;
             }
         }
 
         GestureOutput::None
+    }
+
+    /// Where an abandoned gesture lands. Hands-free recording only ends on a
+    /// completed double-tap, so a stray tap or a too-slow second tap must leave
+    /// it running — falling back to `Idle` would desync from the app, and the
+    /// next double-tap would then cancel the recording instead of stopping it.
+    fn resting_phase(hands_free_recording: bool) -> Phase {
+        if hands_free_recording {
+            Phase::HandsFree
+        } else {
+            Phase::Idle
+        }
     }
 
     pub fn on_key(&mut self, key: Key, pressed: bool, now_ms: u64) -> GestureOutput {
@@ -144,7 +168,7 @@ impl GestureFsm {
                     };
                     GestureOutput::DisarmMicrophone
                 } else {
-                    self.phase = Phase::Idle;
+                    self.phase = Self::resting_phase(toggling_off_hands_free);
                     GestureOutput::None
                 }
             }
@@ -162,7 +186,7 @@ impl GestureFsm {
                         GestureOutput::StartHandsFree
                     }
                 } else {
-                    self.phase = Phase::Idle;
+                    self.phase = Self::resting_phase(toggling_off_hands_free);
                     GestureOutput::None
                 }
             }
@@ -283,6 +307,45 @@ mod tests {
         let _ = fsm.simulate_tap(200);
         let out = fsm.simulate_tap(300);
         assert!(out.contains(&GestureOutput::StopHandsFree));
+    }
+
+    fn start_hands_free(fsm: &mut GestureFsm) {
+        let _ = fsm.simulate_tap(0);
+        let out = fsm.simulate_tap(100);
+        assert!(out.contains(&GestureOutput::StartHandsFree));
+    }
+
+    #[test]
+    fn slow_second_tap_keeps_hands_free_recording() {
+        let mut fsm = GestureFsm::default();
+        start_hands_free(&mut fsm);
+
+        // First tap of a stop gesture, but the second one comes too late.
+        let mut out = fsm.simulate_tap(60_000);
+        push(&mut out, [fsm.on_tick(60_500)]);
+        // The retry must stop the recording — not start a new one, which the
+        // app treats as "cancel" and discards everything dictated so far.
+        out.extend(fsm.simulate_tap(61_000));
+        out.extend(fsm.simulate_tap(61_100));
+
+        assert!(!out.contains(&GestureOutput::StartHandsFree));
+        assert!(!out.contains(&GestureOutput::StartPushToTalk));
+        assert_eq!(out.last(), Some(&GestureOutput::StopHandsFree));
+    }
+
+    #[test]
+    fn hold_during_hands_free_keeps_recording() {
+        let mut fsm = GestureFsm::default();
+        start_hands_free(&mut fsm);
+
+        let mut out = fsm.simulate_hold(60_000, 61_000);
+        assert!(!out.contains(&GestureOutput::StartPushToTalk));
+        assert!(!out.contains(&GestureOutput::StopPushToTalk));
+
+        out.extend(fsm.simulate_tap(62_000));
+        out.extend(fsm.simulate_tap(62_100));
+        assert!(!out.contains(&GestureOutput::StartHandsFree));
+        assert_eq!(out.last(), Some(&GestureOutput::StopHandsFree));
     }
 
     #[test]

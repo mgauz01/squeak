@@ -11,7 +11,7 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, S
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateRoundRectRgn, CreateSolidBrush,
     DeleteDC, DeleteObject, EndPaint, FillRect, GetDC, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, ReleaseDC, RoundRect, SelectClipRgn, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    MonitorFromPoint, ReleaseDC, SelectClipRgn, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBRUSH, HRGN, MONITORINFO,
     MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
@@ -33,8 +33,9 @@ use crate::overlay_grow::{
 };
 use crate::overlay_raster::{apply_coverage_mask, pill_coverage_mask};
 use crate::ui_visual::{
-    lerp_rgb, phase_display_scale, phase_uses_grow_animation, ptt_hold_fraction, scale_rgb,
-    ui_phase, UiPhase,
+    lerp_rgb, phase_display_scale, phase_uses_grow_animation, processing_bar_heights,
+    ptt_hold_fraction, scale_rgb, ui_phase, volume_bar_heights, UiPhase, VOLUME_BAR_COUNT,
+    VOLUME_BAR_RGB,
 };
 
 const LAYERED_BLEND: BLENDFUNCTION = BLENDFUNCTION {
@@ -96,15 +97,12 @@ struct OverlayPaintFp {
     width: i32,
     height: i32,
     plasma_ms: u64,
-    meter: [u16; 5],
+    bars: [i32; VOLUME_BAR_COUNT],
     ptt_milli: u16,
 }
 
 fn overlay_paint_fp(state: &OverlayWindowState, now: u64) -> OverlayPaintFp {
-    let meter = state
-        .meter
-        .bar_levels()
-        .map(|l| (l * 255.0).round().clamp(0.0, 255.0) as u16);
+    let bars = meter_bar_heights(state, now);
     let ptt_milli = if state.phase == UiPhase::Armed {
         (ptt_hold_fraction(state.grow_start_ms, now) * 1000.0).round() as u16
     } else {
@@ -123,8 +121,29 @@ fn overlay_paint_fp(state: &OverlayWindowState, now: u64) -> OverlayPaintFp {
         width: state.current_width,
         height: state.current_height,
         plasma_ms,
-        meter,
+        bars,
         ptt_milli,
+    }
+}
+
+/// Level-meter dot size and tallest bar (px) for a pill of `pill_height`.
+fn meter_bar_metrics(pill_height: i32) -> (i32, i32) {
+    let inner_h = pill_height - 2 * pill_inset_for_height(pill_height);
+    let dot = (inner_h / 8).clamp(2, 4);
+    (dot, (inner_h - 8).max(dot))
+}
+
+/// Current height of every level-meter bar: live mic level while recording,
+/// a travelling pulse while transcribing, resting dots otherwise.
+fn meter_bar_heights(state: &OverlayWindowState, now_ms: u64) -> [i32; VOLUME_BAR_COUNT] {
+    let (dot, max_height) = meter_bar_metrics(state.current_height);
+    match state.phase {
+        UiPhase::RecordingPtt | UiPhase::RecordingHandsFree => {
+            let level = state.meter.bar_levels().into_iter().fold(0.0, f32::max);
+            volume_bar_heights(level, now_ms, dot, max_height)
+        }
+        UiPhase::Processing => processing_bar_heights(now_ms, dot, max_height),
+        UiPhase::Hidden | UiPhase::Armed => [dot; VOLUME_BAR_COUNT],
     }
 }
 
@@ -845,43 +864,38 @@ unsafe fn paint_gloss(
     }
 }
 
+/// Level meter: a centred row of dots that stretch into bars with the voice.
 unsafe fn paint_volume_bars(
     hdc: windows::Win32::Graphics::Gdi::HDC,
     inner: windows::Win32::Foundation::RECT,
     state: &mut OverlayWindowState,
 ) {
-    if state.cached_volume_bar_brush.is_invalid() {
-        state.cached_volume_bar_brush = CreateSolidBrush(colorref(210, 120, 185));
-    }
-    let old = SelectObject(hdc, state.cached_volume_bar_brush);
+    use windows::Win32::Foundation::RECT;
 
-    let bar_w = 3;
-    let gap = 5;
-    let bar_count = 5;
-    let total_w = bar_w * bar_count + gap * (bar_count - 1);
+    if state.cached_volume_bar_brush.is_invalid() {
+        let (r, g, b) = VOLUME_BAR_RGB;
+        state.cached_volume_bar_brush = CreateSolidBrush(colorref(r, g, b));
+    }
+
+    let (dot, _) = meter_bar_metrics(state.current_height);
+    let gap = dot + 1;
+    let bar_count = VOLUME_BAR_COUNT as i32;
+    let total_w = dot * bar_count + gap * (bar_count - 1);
     let start_x = inner.left + (inner.right - inner.left - total_w) / 2;
     let center_y = (inner.top + inner.bottom) / 2;
-    let max_half = ((inner.bottom - inner.top) / 2 - 2).max(3);
 
-    let levels = if matches!(
-        state.phase,
-        UiPhase::RecordingPtt | UiPhase::RecordingHandsFree
-    ) {
-        state.meter.bar_levels()
-    } else {
-        // Processing: gentle decay of last captured levels.
-        state.meter.bar_levels().map(|l| (l * 0.55).max(0.08))
-    };
-
-    for (i, level) in levels.iter().enumerate() {
-        let height = (2 + (level * max_half as f32 * 2.0) as i32).clamp(2, max_half * 2);
-        let x = start_x + i as i32 * (bar_w + gap);
+    let heights = meter_bar_heights(state, GetTickCount64());
+    for (i, height) in heights.into_iter().enumerate() {
+        let x = start_x + i as i32 * (dot + gap);
         let top = center_y - height / 2;
-        let bottom = center_y + height / 2;
-        let _ = RoundRect(hdc, x, top, x + bar_w, bottom, 1, 1);
+        let bar = RECT {
+            left: x,
+            top,
+            right: x + dot,
+            bottom: top + height,
+        };
+        let _ = FillRect(hdc, &bar, state.cached_volume_bar_brush);
     }
-
-    let _ = SelectObject(hdc, old);
 }
 
 fn colorref(r: u8, g: u8, b: u8) -> COLORREF {
