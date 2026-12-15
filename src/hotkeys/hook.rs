@@ -91,7 +91,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION as i32 {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
         if let Some(key) = virtual_key_to_gesture_key(kb.vkCode) {
-            let pressed = wparam.0 as u32 == WM_KEYDOWN as u32;
+            let pressed = wparam.0 as u32 == WM_KEYDOWN;
             let now = GetTickCount64();
             GESTURE_FSM.with(|fsm| {
                 let mut fsm = fsm.borrow_mut();

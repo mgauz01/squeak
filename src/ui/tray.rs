@@ -85,6 +85,7 @@ fn append_checked_choice<T: Copy + PartialEq>(
     Ok(())
 }
 
+#[cfg(any(feature = "gec-tiny", feature = "gec-coedit", feature = "gec-llama"))]
 fn append_grammar_item(
     menu: &Submenu,
     label: &str,
@@ -340,7 +341,6 @@ fn run_tray(
             }
             if check_updates_id == event.id() {
                 let _ = event_tx_menu.send(AppEvent::UserAction(UserAction::CheckForUpdates));
-                return;
             }
         }));
 

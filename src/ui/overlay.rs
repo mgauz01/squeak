@@ -470,7 +470,7 @@ unsafe extern "system" fn overlay_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             present_layered_overlay(hwnd);
-            let _ = EndPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
         WM_TIMER if wparam.0 == ANIM_TIMER_ID => {
@@ -719,8 +719,6 @@ unsafe fn paint_overlay(
         }
         state.cached_plasma_brushes.clear();
 
-        let inner_w = inner.right - inner.left;
-        let strip_w = (inner_w + PLASMA_STRIPS - 1) / PLASMA_STRIPS;
         for i in 0..PLASMA_STRIPS {
             let x_norm = (i as f32 + 0.5) / PLASMA_STRIPS as f32;
             let (r, g, b) = plasma_rgb(x_norm, 0.5, tick_s as f32, state.phase);
