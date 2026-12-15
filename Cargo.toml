@@ -84,3 +84,8 @@ windows = { version = "0.58", features = [
 
 [dev-dependencies]
 pretty_assertions = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

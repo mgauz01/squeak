@@ -64,18 +64,22 @@ pub fn pill_coverage_mask(width: i32, height: i32) -> Vec<u8> {
 pub fn apply_coverage_mask(pixels: &mut [u8], coverage: &[u8], width: i32, height: i32) {
     let w = width.max(0) as usize;
     let h = height.max(0) as usize;
-    if pixels.len() < w * h * 4 || coverage.len() < w * h {
+    let total = w * h;
+    if pixels.len() < total * 4 || coverage.len() < total {
         return;
     }
-    for y in 0..h {
-        for x in 0..w {
-            let alpha = coverage[y * w + x];
-            let cov = alpha as f32 / 255.0;
-            let i = (y * w + x) * 4;
-            pixels[i] = (pixels[i] as f32 * cov).round() as u8;
-            pixels[i + 1] = (pixels[i + 1] as f32 * cov).round() as u8;
-            pixels[i + 2] = (pixels[i + 2] as f32 * cov).round() as u8;
-            pixels[i + 3] = alpha;
+    let (chunks, _) = pixels[..total * 4].as_chunks_mut::<4>();
+    for (&alpha, px) in coverage[..total].iter().zip(chunks) {
+        match alpha {
+            0 => px.fill(0),
+            255 => px[3] = 255,
+            a => {
+                let a32 = a as u32;
+                px[0] = ((px[0] as u32 * a32 + 127) / 255) as u8;
+                px[1] = ((px[1] as u32 * a32 + 127) / 255) as u8;
+                px[2] = ((px[2] as u32 * a32 + 127) / 255) as u8;
+                px[3] = a;
+            }
         }
     }
 }

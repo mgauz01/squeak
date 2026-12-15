@@ -93,6 +93,8 @@ impl AudioCapture {
         {
             let mut state = self.state.lock().unwrap();
             state.buffer.clear();
+            // Pre-reserve 10 s of 16 kHz mono audio to avoid reallocations on the audio thread.
+            state.buffer.reserve(TARGET_SAMPLE_RATE as usize * 10);
         }
         if let Some(meter) = &self.level_meter {
             meter.reset();
@@ -297,15 +299,16 @@ impl OnTheFlyResampler {
             let sidx = src_pos.floor() as isize;
             let frac = (src_pos - sidx as f64) as f32;
 
+            let last_idx = self.mono.len() - 1;
             let s0 = if sidx < 0 {
                 self.last_sample
             } else {
-                self.mono[sidx as usize]
+                self.mono[(sidx as usize).min(last_idx)]
             };
-            let s1 = if (sidx + 1) as usize >= self.mono.len() {
-                self.mono[self.mono.len() - 1]
+            let s1 = if sidx + 1 < 0 {
+                self.last_sample
             } else {
-                self.mono[(sidx + 1) as usize]
+                self.mono[((sidx + 1) as usize).min(last_idx)]
             };
             out.push(s0 + frac * (s1 - s0));
         }
