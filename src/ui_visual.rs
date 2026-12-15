@@ -73,6 +73,59 @@ pub fn phase_display_scale(phase: UiPhase) -> f32 {
     }
 }
 
+/// Bars in the pill's level meter.
+pub const VOLUME_BAR_COUNT: usize = 10;
+/// Light lavender, readable on every tone of the purple plasma.
+pub const VOLUME_BAR_RGB: (u8, u8, u8) = (232, 206, 240);
+/// Mic level (0..=1) below which the meter rests as a row of dots, so room
+/// noise does not make it twitch.
+const VOLUME_NOISE_FLOOR: f32 = 0.06;
+
+/// Bar heights in px for the recording pill's level meter.
+///
+/// At rest every bar is a `dot`-sized square, so the meter reads as a dotted
+/// line. With voice the dots stretch into bars — tallest mid-pill, each swaying
+/// on its own rhythm so the row moves like a waveform instead of one block.
+pub fn volume_bar_heights(
+    level: f32,
+    time_ms: u64,
+    dot: i32,
+    max_height: i32,
+) -> [i32; VOLUME_BAR_COUNT] {
+    let voice = ((level - VOLUME_NOISE_FLOOR) / (1.0 - VOLUME_NOISE_FLOOR))
+        .clamp(0.0, 1.0)
+        .sqrt();
+    let span = (max_height - dot).max(0) as f32;
+    let t = time_ms as f64 / 1000.0;
+    let mid = (VOLUME_BAR_COUNT - 1) as f32 / 2.0;
+
+    std::array::from_fn(|i| {
+        let x = (i as f32 - mid) / mid;
+        let envelope = 1.0 - 0.45 * x * x;
+        let rate = 5.0 + 1.7 * (i % 4) as f64;
+        let sway = 0.5 + 0.5 * (t * rate + i as f64 * 1.9).sin() as f32;
+        let gain = envelope * (0.55 + 0.45 * sway);
+        dot + (voice * gain * span).round() as i32
+    })
+}
+
+/// Bar heights while transcribing: a soft pulse travelling along the dots.
+pub fn processing_bar_heights(time_ms: u64, dot: i32, max_height: i32) -> [i32; VOLUME_BAR_COUNT] {
+    const SWEEP_MS: u64 = 900;
+    const PULSE_HALF_WIDTH: f32 = 1.8;
+
+    let span = (max_height - dot).max(0) as f32 * 0.45;
+    let progress = (time_ms % SWEEP_MS) as f32 / SWEEP_MS as f32;
+    // Start and end just outside the row so the pulse slides in and out.
+    let travel = VOLUME_BAR_COUNT as f32 - 1.0 + 2.0 * PULSE_HALF_WIDTH;
+    let centre = progress * travel - PULSE_HALF_WIDTH;
+
+    std::array::from_fn(|i| {
+        let lift = (1.0 - (i as f32 - centre).abs() / PULSE_HALF_WIDTH).max(0.0);
+        dot + (lift * span).round() as i32
+    })
+}
+
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn lerp_rgb(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let t = t.clamp(0.0, 1.0);
@@ -175,6 +228,44 @@ mod tests {
     fn armed_uses_inactive_scale() {
         assert!((phase_display_scale(UiPhase::Armed) - PILL_INACTIVE_SCALE).abs() < f32::EPSILON);
         assert!((phase_display_scale(UiPhase::RecordingPtt) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn meter_rests_as_dots_when_quiet() {
+        assert_eq!(volume_bar_heights(0.0, 1234, 3, 18), [3; VOLUME_BAR_COUNT]);
+        // Room noise below the floor must not move the dots.
+        assert_eq!(volume_bar_heights(0.05, 1234, 3, 18), [3; VOLUME_BAR_COUNT]);
+    }
+
+    #[test]
+    fn meter_bars_grow_with_voice_and_stay_in_bounds() {
+        for time_ms in (0..3_000).step_by(50) {
+            let quiet = volume_bar_heights(0.2, time_ms, 3, 18);
+            let loud = volume_bar_heights(1.0, time_ms, 3, 18);
+            for i in 0..VOLUME_BAR_COUNT {
+                assert!((3..=18).contains(&loud[i]), "bar {i} = {}", loud[i]);
+                assert!(loud[i] >= quiet[i]);
+                assert!(loud[i] > 3, "bar {i} stayed a dot at full level");
+            }
+        }
+    }
+
+    #[test]
+    fn meter_bars_move_independently() {
+        let heights = volume_bar_heights(1.0, 500, 3, 18);
+        let distinct: std::collections::HashSet<i32> = heights.into_iter().collect();
+        assert!(distinct.len() >= 4, "bars moved as one block: {heights:?}");
+    }
+
+    #[test]
+    fn processing_pulse_travels_along_the_dots() {
+        let peak_at = |time_ms| {
+            let heights = processing_bar_heights(time_ms, 3, 18);
+            assert!(heights.iter().all(|h| (3..=18).contains(h)));
+            (0..VOLUME_BAR_COUNT).max_by_key(|&i| heights[i]).unwrap()
+        };
+        assert!(peak_at(200) < peak_at(450));
+        assert!(peak_at(450) < peak_at(700));
     }
 
     #[test]
