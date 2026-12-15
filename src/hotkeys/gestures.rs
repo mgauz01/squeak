@@ -2,6 +2,7 @@
 //!
 //! Planning defaults: 300 ms PTT min hold, 400 ms double-tap window.
 
+use crate::app::{AppEvent, RecordingMode};
 use crate::timing;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +16,23 @@ pub enum GestureOutput {
     StopPushToTalk,
     StartHandsFree,
     StopHandsFree,
+}
+
+/// The app event a gesture stands for, if any.
+pub fn gesture_to_event(output: GestureOutput) -> Option<AppEvent> {
+    match output {
+        GestureOutput::None => None,
+        GestureOutput::ArmMicrophone => Some(AppEvent::ArmRecording),
+        GestureOutput::DisarmMicrophone => Some(AppEvent::DisarmRecording),
+        GestureOutput::StartPushToTalk => Some(AppEvent::StartRecording {
+            mode: RecordingMode::PushToTalk,
+        }),
+        GestureOutput::StopPushToTalk => Some(AppEvent::StopRecording),
+        GestureOutput::StartHandsFree => Some(AppEvent::StartRecording {
+            mode: RecordingMode::HandsFree,
+        }),
+        GestureOutput::StopHandsFree => Some(AppEvent::StopRecording),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

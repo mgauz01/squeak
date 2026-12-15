@@ -6,16 +6,14 @@ use std::time::Instant;
 use crossbeam_channel::Receiver;
 use tracing::{info, warn};
 
+use crate::app::pipeline::{self, Transcript};
 use crate::app::single_instance::SingleInstance;
 use crate::app::state::{is_update_blocked_state, AppState, StateMachine, TransitionError};
 use crate::app::{AppEvent, UserAction};
 use crate::asr::{
-    model_dir, model_is_complete, ort_accelerator_summary, AsrError, AsrWorker, AsrWorkerConfig,
+    model_dir, model_is_complete, ort_accelerator_summary, AsrWorker, AsrWorkerConfig,
 };
-use crate::audio::{
-    log_audio_stats, maybe_write_debug_wav, peak_normalize, trim_leading_silence,
-    trim_trailing_silence, AudioCapture, AudioError, AudioLevelMeter, TARGET_SAMPLE_RATE,
-};
+use crate::audio::{AudioCapture, AudioError, AudioLevelMeter};
 use crate::config::{AsrModelId, Config, GrammarModelId};
 use crate::hotkeys;
 use crate::output::{DeliveryChain, DeliveryError, DeliveryOutcome};
@@ -532,76 +530,14 @@ impl AppRuntime {
             Some(audio) => audio.stop().map_err(|e| e.to_string()),
             None => Err("microphone not available".to_string()),
         };
-        let mut samples = match stopped {
+        let samples = match stopped {
             Ok(samples) => samples,
             Err(message) => return self.fail_processing(&message),
         };
         let capture_ms = pipeline_start.elapsed().as_millis();
 
-        let prep_start = Instant::now();
-        let stats = peak_normalize(&mut samples);
-        log_audio_stats(stats);
-        maybe_write_debug_wav(&samples);
-
-        if samples.is_empty() {
-            return self.fail_processing("empty audio");
-        }
-
-        if stats.peak < 0.001 {
-            return self.fail_processing(
-                "no speech detected (microphone level too quiet — check mic input or speak closer)",
-            );
-        }
-
-        if stats.normalized_rms < 0.008 {
-            return self.fail_processing(&format!(
-                "no speech detected (mostly silence — hold Win+Ctrl, speak, then release; captured {} ms, raw rms {:.4}, norm rms {:.4})",
-                stats.duration_ms, stats.rms, stats.normalized_rms
-            ));
-        }
-
-        if !trim_leading_silence(&mut samples, 0.012, (TARGET_SAMPLE_RATE / 100) as usize) {
-            return self.fail_processing(&format!(
-                "no speech detected (only silence in recording — speak while holding Win+Ctrl; captured {} ms)",
-                stats.duration_ms
-            ));
-        }
-
-        trim_trailing_silence(&mut samples, 0.012, (TARGET_SAMPLE_RATE / 100) as usize);
-
-        if samples.len() < 1280 {
-            return self.fail_processing(&format!(
-                "recording too short after trimming silence ({} ms) — hold Win+Ctrl longer while speaking",
-                (samples.len() as u64 * 1000) / TARGET_SAMPLE_RATE as u64
-            ));
-        }
-
         if self.asr.is_downloading() {
             return self.fail_processing("model is still downloading");
-        }
-        let prep_ms = prep_start.elapsed().as_millis();
-        let trimmed_audio_ms = (samples.len() as u64 * 1000) / TARGET_SAMPLE_RATE as u64;
-
-        let asr_start = Instant::now();
-        let raw = match self.asr.transcribe(model, samples) {
-            Ok(raw) => raw,
-            Err(err) => {
-                let message = match err {
-                    AsrError::EmptyAudio => "empty audio".to_string(),
-                    AsrError::AudioTooShort { samples, min } => format!(
-                        "recording too short ({samples} samples; hold Win+Ctrl longer and speak before release — need at least {min})"
-                    ),
-                    other => other.to_string(),
-                };
-                return self.fail_processing(&message);
-            }
-        };
-        let asr_ms = asr_start.elapsed().as_millis();
-
-        if raw.trim().is_empty() {
-            return self.fail_processing(&format!(
-                "no speech detected (recognizer returned empty — {trimmed_audio_ms} ms audio after trim; speak clearly before release)"
-            ));
         }
 
         let context = foreground_process_name()
@@ -611,19 +547,24 @@ impl AppRuntime {
             context,
             grammar_enabled: self.config.grammar_enabled(),
         };
-        let post_start = Instant::now();
-        let text = postprocess::postprocess_with_worker(
-            &raw,
-            options,
-            Some(&self.grammar),
-            self.config.grammar_model(),
+        let grammar_model = self.config.grammar_model();
+        let asr = &self.asr;
+        let grammar = &self.grammar;
+        let transcript = pipeline::transcribe_capture(
+            samples,
+            |speech| asr.transcribe(model, speech),
+            |raw| postprocess::postprocess_with_worker(raw, options, Some(grammar), grammar_model),
         );
-        let post_ms = post_start.elapsed().as_millis();
-
-        if text.is_empty() {
-            return self
-                .fail_processing(&format!("empty transcript after cleanup (raw was {raw:?})"));
-        }
+        let Transcript {
+            text,
+            audio_ms: trimmed_audio_ms,
+            prep_ms,
+            asr_ms,
+            post_ms,
+        } = match transcript {
+            Ok(transcript) => transcript,
+            Err(failure) => return self.fail_processing(&failure.to_string()),
+        };
 
         info!("Transcript: {text:?}");
 

@@ -1,5 +1,6 @@
 mod coordinator;
 mod events;
+pub mod pipeline;
 mod single_instance;
 mod state;
 
