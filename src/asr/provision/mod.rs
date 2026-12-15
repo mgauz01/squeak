@@ -14,7 +14,7 @@ mod canary;
 use std::path::{Path, PathBuf};
 
 use crate::asr::engine::ModelDownloadError;
-use crate::config::{model_dir_for, AsrModelId, ModelTier};
+use crate::config::{model_dir_for, AsrModelId};
 
 pub use moonshine::REQUIRED_MODEL_FILES;
 
@@ -40,13 +40,6 @@ pub fn model_is_complete(model: AsrModelId, dir: &Path) -> bool {
         #[cfg(feature = "canary")]
         AsrModelId::Canary => canary::is_complete(dir),
     }
-}
-
-/// Backward-compatible Moonshine-only check.
-pub fn moonshine_model_is_complete(dir: &Path) -> bool {
-    moonshine::is_complete(dir, ModelTier::Small)
-        || moonshine::is_complete(dir, ModelTier::Tiny)
-        || moonshine::is_complete(dir, ModelTier::Medium)
 }
 
 pub fn ensure_model(

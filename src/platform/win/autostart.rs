@@ -1,13 +1,18 @@
 //! Windows startup folder / Run-key integration for `config.autostart`.
 
 use std::io;
+use std::os::windows::process::CommandExt;
 use std::process::Command;
 
+const CREATE_NO_WINDOW: u32 = 0x08000000;
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const VALUE_NAME: &str = "Squeak";
 
 fn run_command(program: &str, args: &[&str], err: &str) -> io::Result<()> {
-    let status = Command::new(program).args(args).status()?;
+    let status = Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()?;
     if status.success() {
         Ok(())
     } else {

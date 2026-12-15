@@ -165,7 +165,7 @@ fn ensure_ready(
     #[cfg(not(any(feature = "gec-tiny", feature = "gec-coedit", feature = "gec-llama")))]
     {
         let _ = (state, model, downloading);
-        return Err(GrammarError::Unavailable);
+        Err(GrammarError::Unavailable)
     }
 
     #[cfg(any(feature = "gec-tiny", feature = "gec-coedit", feature = "gec-llama"))]

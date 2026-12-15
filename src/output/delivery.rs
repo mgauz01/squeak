@@ -115,18 +115,12 @@ fn settle_focus(target: FocusTarget) -> bool {
 fn try_inject(text: &str, captured_focus: Option<FocusTarget>) -> bool {
     if let Some(target) = captured_focus {
         let _ = settle_focus(target);
-        if inject::inject_unicode(text).is_ok() {
-            if focus::is_target_focused(target) {
-                return true;
-            }
+        if inject::inject_unicode(text).is_ok() && focus::is_target_focused(target) {
+            return true;
         }
     }
 
-    if focus::has_text_focus() && inject::inject_unicode(text).is_ok() {
-        return true;
-    }
-
-    false
+    focus::has_text_focus() && inject::inject_unicode(text).is_ok()
 }
 
 fn try_clipboard_paste(text: &str, captured_focus: Option<FocusTarget>) -> bool {
@@ -141,9 +135,5 @@ fn try_clipboard_paste(text: &str, captured_focus: Option<FocusTarget>) -> bool 
         }
     }
 
-    if focus::has_text_focus() && inject::inject_paste().is_ok() {
-        return true;
-    }
-
-    false
+    focus::has_text_focus() && inject::inject_paste().is_ok()
 }

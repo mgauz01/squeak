@@ -115,49 +115,6 @@ fn pad_to_streaming_chunks(samples: &[f32]) -> Cow<'_, [f32]> {
     Cow::Owned(padded)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pads_partial_final_chunk_to_multiple_of_1280() {
-        let input = vec![0.0; 1284];
-        let padded = pad_to_streaming_chunks(&input);
-        assert_eq!(padded.len(), 2560);
-        assert_eq!(&padded[..1284], &input[..]);
-        assert!(padded[1284..].iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn exact_chunk_multiple_unchanged() {
-        let input = vec![0.5; 2560];
-        let padded = pad_to_streaming_chunks(&input);
-        assert_eq!(padded, input);
-    }
-
-    #[test]
-    fn single_tail_pad_only() {
-        let input = vec![1.0; 1284];
-        let padded = pad_to_streaming_chunks(&input);
-        assert_eq!(padded.len(), 2560);
-        assert_eq!(&padded[..1284], &input[..]);
-        assert!(padded[1284..].iter().all(|&v| v == 0.0));
-    }
-
-    #[test]
-    fn prebuilt_ort_does_not_offer_xnnpack() {
-        assert!(!xnnpack_available());
-    }
-
-    #[test]
-    fn detects_directml_slice_errors() {
-        assert!(is_likely_directml_inference_error(
-            "inference error: Non-zero status code returned while running Slice node. 80070057"
-        ));
-        assert!(!is_likely_directml_inference_error("recording too short"));
-    }
-}
-
 /// Whether XNNPACK can actually be used in this binary.
 ///
 /// The `ort/xnnpack` crate feature only enables registration APIs. Microsoft's
@@ -258,4 +215,47 @@ pub fn is_likely_directml_inference_error(message: &str) -> bool {
         || lower.contains("dml")
         || lower.contains("directml")
         || (lower.contains("slice") && lower.contains("inference"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pads_partial_final_chunk_to_multiple_of_1280() {
+        let input = vec![0.0; 1284];
+        let padded = pad_to_streaming_chunks(&input);
+        assert_eq!(padded.len(), 2560);
+        assert_eq!(&padded[..1284], &input[..]);
+        assert!(padded[1284..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn exact_chunk_multiple_unchanged() {
+        let input = vec![0.5; 2560];
+        let padded = pad_to_streaming_chunks(&input);
+        assert_eq!(padded, input);
+    }
+
+    #[test]
+    fn single_tail_pad_only() {
+        let input = vec![1.0; 1284];
+        let padded = pad_to_streaming_chunks(&input);
+        assert_eq!(padded.len(), 2560);
+        assert_eq!(&padded[..1284], &input[..]);
+        assert!(padded[1284..].iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn prebuilt_ort_does_not_offer_xnnpack() {
+        assert!(!xnnpack_available());
+    }
+
+    #[test]
+    fn detects_directml_slice_errors() {
+        assert!(is_likely_directml_inference_error(
+            "inference error: Non-zero status code returned while running Slice node. 80070057"
+        ));
+        assert!(!is_likely_directml_inference_error("recording too short"));
+    }
 }

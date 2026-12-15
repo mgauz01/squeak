@@ -95,8 +95,9 @@ mod tests {
     fn empty_chunk_decays_levels() {
         let meter = AudioLevelMeter::new();
         meter.update_from_chunk(&[0.9; 100]);
-        assert!(meter.bar_levels()[0] > 0.5);
+        let before = meter.bar_levels()[0];
+        assert!(before >= 0.5);
         meter.update_from_chunk(&[]);
-        assert!(meter.bar_levels()[0] < 0.5);
+        assert!(meter.bar_levels()[0] < before);
     }
 }

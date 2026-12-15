@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use tracing::{info, warn};
 
 use crate::app::AppEvent;
@@ -40,6 +41,7 @@ pub struct AsrWorkerConfig {
     pub directml: bool,
     pub threads: usize,
     pub xnnpack: bool,
+    pub idle_unload_secs: u64,
 }
 
 impl AsrWorkerConfig {
@@ -48,6 +50,7 @@ impl AsrWorkerConfig {
             directml: config.directml,
             threads: config.asr_thread_count(),
             xnnpack: config.xnnpack,
+            idle_unload_secs: config.idle_unload_secs,
         }
     }
 }
@@ -58,6 +61,7 @@ impl Default for AsrWorkerConfig {
             directml: false,
             threads: recommended_thread_count(),
             xnnpack: false,
+            idle_unload_secs: 600,
         }
     }
 }
@@ -174,7 +178,23 @@ fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: A
         loaded_on_directml: false,
     };
 
-    for cmd in rx {
+    loop {
+        let cmd = if state.engine.is_some() && state.ort.idle_unload_secs > 0 {
+            match rx.recv_timeout(Duration::from_secs(state.ort.idle_unload_secs)) {
+                Ok(cmd) => cmd,
+                Err(RecvTimeoutError::Timeout) => {
+                    unload_idle_engine(&mut state);
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            }
+        };
+
         match cmd {
             WorkerCommand::EnsureReady { model, reply } => {
                 let result = ensure_ready(&mut state, model, &downloading);
@@ -197,6 +217,20 @@ fn worker_main(rx: Receiver<WorkerCommand>, downloading: Arc<AtomicBool>, ort: A
     }
 
     info!("ASR worker shutting down");
+}
+
+fn unload_idle_engine(state: &mut WorkerState) {
+    if state.engine.take().is_some() {
+        let model_name = state
+            .loaded
+            .take()
+            .map(|m| m.config_key())
+            .unwrap_or_else(|| "unknown".into());
+        info!(
+            "Unloaded idle speech model ({model_name}) after {}s of inactivity",
+            state.ort.idle_unload_secs
+        );
+    }
 }
 
 fn ensure_ready(
@@ -358,6 +392,7 @@ mod tests {
                 directml: true,
                 threads: 4,
                 xnnpack: false,
+                idle_unload_secs: 600,
             },
             force_cpu: true,
             loaded_on_directml: false,
@@ -366,5 +401,19 @@ mod tests {
             &state,
             AsrModelId::moonshine(crate::config::ModelTier::Small)
         ));
+    }
+
+    #[test]
+    fn unload_idle_engine_drops_loaded_model() {
+        let mut state = WorkerState {
+            loaded: Some(AsrModelId::moonshine(crate::config::ModelTier::Small)),
+            engine: Some(Box::new(MockAsrEngine::new("ok"))),
+            ort: AsrWorkerConfig::default(),
+            force_cpu: false,
+            loaded_on_directml: false,
+        };
+        unload_idle_engine(&mut state);
+        assert!(state.engine.is_none());
+        assert!(state.loaded.is_none());
     }
 }

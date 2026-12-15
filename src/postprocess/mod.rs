@@ -85,16 +85,6 @@ fn collapse_word_repeats(text: &str, max_run: usize) -> String {
     out.join(" ")
 }
 
-#[cfg(test)]
-mod tests {
-    use super::collapse_word_repeats;
-
-    #[test]
-    fn collapse_word_repeats_caps_stutter() {
-        assert_eq!(collapse_word_repeats("Ooh la la la la la", 2), "Ooh la la");
-    }
-}
-
 #[cfg(windows)]
 pub fn postprocess_with_worker(
     raw: &str,
@@ -120,4 +110,14 @@ pub fn postprocess_with_worker(
 
     let collapsed = collapse_word_repeats(&after_grammar, 2);
     punctuation::apply_punctuation(&collapsed, options.context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collapse_word_repeats;
+
+    #[test]
+    fn collapse_word_repeats_caps_stutter() {
+        assert_eq!(collapse_word_repeats("Ooh la la la la la", 2), "Ooh la la");
+    }
 }

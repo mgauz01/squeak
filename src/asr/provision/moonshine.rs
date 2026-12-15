@@ -104,14 +104,6 @@ pub fn download_tarball_to_dir_optional(
     Ok(target.to_path_buf())
 }
 
-pub fn extract_tarball(
-    archive_path: &Path,
-    target_dir: &Path,
-    required_files: &[&str],
-) -> Result<(), ModelDownloadError> {
-    extract_tarball_optional(archive_path, target_dir, required_files, &[])
-}
-
 pub fn extract_tarball_optional(
     archive_path: &Path,
     target_dir: &Path,
