@@ -246,7 +246,8 @@ impl AppRuntime {
                 // The hotkey was released: without this the pill stays "armed" after
                 // the dictation is delivered.
                 self.mic_armed = false;
-                self.process_recording()?;
+                let is_hands_free = prev == AppState::RecordingHandsFree;
+                self.process_recording(is_hands_free)?;
             }
             (AppState::RecordingPtt | AppState::RecordingHandsFree, AppState::Idle) => {
                 if let Some(audio) = self.audio.as_mut() {
@@ -520,7 +521,7 @@ impl AppRuntime {
             .map_err(RuntimeError::Audio)
     }
 
-    fn process_recording(&mut self) -> Result<(), RuntimeError> {
+    fn process_recording(&mut self, is_hands_free: bool) -> Result<(), RuntimeError> {
         let pipeline_start = Instant::now();
         let model = self.config.asr_model();
 
@@ -552,10 +553,10 @@ impl AppRuntime {
             );
         }
 
-        if stats.rms < 0.008 {
+        if stats.normalized_rms < 0.008 {
             return self.fail_processing(&format!(
-                "no speech detected (mostly silence — hold Win+Ctrl, speak, then release; captured {} ms)",
-                stats.duration_ms
+                "no speech detected (mostly silence — hold Win+Ctrl, speak, then release; captured {} ms, raw rms {:.4}, norm rms {:.4})",
+                stats.duration_ms, stats.rms, stats.normalized_rms
             ));
         }
 
@@ -634,8 +635,13 @@ impl AppRuntime {
             .map_err(RuntimeError::State)?;
 
         let captured = self.injection_target.take();
+        let target = if is_hands_free {
+            FocusTarget::capture().or(captured)
+        } else {
+            captured
+        };
         let deliver_start = Instant::now();
-        let outcome = self.delivery.deliver(&text, captured);
+        let outcome = self.delivery.deliver(&text, target);
         let deliver_ms = deliver_start.elapsed().as_millis();
         let total_ms = pipeline_start.elapsed().as_millis();
         info!(

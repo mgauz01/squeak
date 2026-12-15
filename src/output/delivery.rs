@@ -10,7 +10,8 @@ use crate::output::clipboard::{self, ClipboardError};
 use crate::output::inject::{self, InjectError};
 use crate::platform::win::focus::{self, FocusTarget};
 
-const FOCUS_SETTLE_MS: u64 = 20;
+const FOCUS_SETTLE_MS: u64 = 40;
+const CLIPBOARD_SETTLE_MS: u64 = 15;
 
 #[derive(Debug, Error)]
 pub enum DeliveryError {
@@ -112,28 +113,47 @@ fn settle_focus(target: FocusTarget) -> bool {
     restored || focus::is_target_focused(target)
 }
 
-fn try_inject(text: &str, captured_focus: Option<FocusTarget>) -> bool {
+fn ensure_paste_focus(captured_focus: Option<FocusTarget>) -> bool {
     if let Some(target) = captured_focus {
-        let _ = settle_focus(target);
-        if inject::inject_unicode(text).is_ok() && focus::is_target_focused(target) {
+        if settle_focus(target) {
             return true;
         }
+        warn!("Captured focus target could not be restored; falling back to active window");
     }
+    focus::has_text_focus()
+}
 
-    focus::has_text_focus() && inject::inject_unicode(text).is_ok()
+fn try_inject(text: &str, captured_focus: Option<FocusTarget>) -> bool {
+    if !ensure_paste_focus(captured_focus) {
+        warn!("No focused window available for unicode injection");
+        return false;
+    }
+    match inject::inject_unicode(text) {
+        Ok(()) => true,
+        Err(err) => {
+            warn!("Unicode injection failed: {err}");
+            false
+        }
+    }
 }
 
 fn try_clipboard_paste(text: &str, captured_focus: Option<FocusTarget>) -> bool {
-    if clipboard::set_text(text).is_err() {
+    if let Err(err) = clipboard::set_text(text) {
+        warn!("Clipboard write failed before paste: {err}");
         return false;
     }
 
-    if let Some(target) = captured_focus {
-        let _ = settle_focus(target);
-        if inject::inject_paste().is_ok() && focus::is_target_focused(target) {
-            return true;
-        }
+    if !ensure_paste_focus(captured_focus) {
+        warn!("No focused window available for clipboard paste");
+        return false;
     }
 
-    focus::has_text_focus() && inject::inject_paste().is_ok()
+    thread::sleep(Duration::from_millis(CLIPBOARD_SETTLE_MS));
+    match inject::inject_paste() {
+        Ok(()) => true,
+        Err(err) => {
+            warn!("Ctrl+V SendInput failed: {err}");
+            false
+        }
+    }
 }

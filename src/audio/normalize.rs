@@ -17,6 +17,7 @@ pub struct AudioStats {
     pub peak: f32,
     pub rms: f32,
     pub normalized_peak: f32,
+    pub normalized_rms: f32,
 }
 
 pub fn analyze(samples: &[f32]) -> AudioStats {
@@ -44,6 +45,7 @@ pub fn analyze(samples: &[f32]) -> AudioStats {
         peak,
         rms,
         normalized_peak: peak,
+        normalized_rms: rms,
     }
 }
 
@@ -68,9 +70,10 @@ pub fn peak_normalize(samples: &mut [f32]) -> AudioStats {
         for sample in samples.iter_mut() {
             *sample = (*sample * gain).clamp(-1.0, 1.0);
         }
-        // Since TARGET_PEAK and HOT_ATTENUATION are <= 1.0, the new peak
-        // is exactly stats.peak * gain (clamping doesn't change it).
+        // Since TARGET_PEAK and HOT_ATTENUATION are <= 1.0, the new peak and RMS
+        // scale linearly by `gain` (clamping doesn't alter them).
         stats.normalized_peak = stats.peak * gain;
+        stats.normalized_rms = stats.rms * gain;
     }
 
     stats
@@ -126,6 +129,7 @@ pub fn log_audio_stats(stats: AudioStats) {
         peak = format!("{:.4}", stats.peak),
         rms = format!("{:.4}", stats.rms),
         normalized_peak = format!("{:.4}", stats.normalized_peak),
+        normalized_rms = format!("{:.4}", stats.normalized_rms),
         "Audio capture stats"
     );
 }
@@ -193,6 +197,7 @@ mod tests {
         let stats = peak_normalize(&mut samples);
         assert!(stats.normalized_peak >= 0.5);
         assert!(stats.normalized_peak <= 0.8);
+        assert!(stats.normalized_rms > stats.rms * 10.0);
     }
 
     #[test]

@@ -21,8 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, KillTimer, PostMessageW, RegisterClassW, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateLayeredWindow,
     GWLP_USERDATA, HWND_TOPMOST, MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SW_HIDE, SW_SHOW, ULW_ALPHA, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_TIMER,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT,
+    WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 use crate::app::AppState;
@@ -436,7 +437,7 @@ unsafe fn apply_overlay_phase(hwnd: HWND, phase: UiPhase) {
             }
             state.last_meter_seq = state.meter.update_seq();
             state.stale_meter_ticks = 0;
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             update_pill_geometry(hwnd, state);
             present_layered_overlay(hwnd, state);
         }
